@@ -1350,8 +1350,9 @@ class _ReportGeneratorDialogState extends State<_ReportGeneratorDialog> {
 
 List<String> _collegeDepartmentOptions(List<ReportEnterprise> enterprises) {
   final depts = <String>{
-    'ICT', 'Construction', 'Electrical', 'Mechanical', 'Textile',
-    'Automotive', 'Manufacturing', 'Civil Engineering', 'Other',
+    'ከ/ግብርና', 'ኮብል ንጣፍ', 'እንጨት', 'ልብስ ስፌት', 'ዳቦ እና ኬክ',
+    'እንጨት እና ብረታ ብረት', 'ንግድ', 'አገልግሎት', 'ዳቦ ሽያጭ',
+    'ኮንስትራክሽን', 'ብሎኬት ማምረት', 'ደ/ም/ዝ',
   };
   for (final e in enterprises) {
     if (e.department.isNotEmpty) depts.add(e.department);

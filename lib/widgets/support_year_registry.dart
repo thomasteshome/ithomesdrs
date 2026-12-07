@@ -30,11 +30,10 @@ const String gicActiveProgression = 'ነባር (Existing/Active)';
 
 /// Concrete college / expert assistance an enterprise has received.
 const List<String> gicSupportProvidedOptions = [
-  'Technical Training',
-  'Business/Financial Coaching',
-  'Workspace/Equipment',
-  'Market Linkage',
-  'Formalization/Licensing',
+  'የሒሳብ መዝገብ አያያዝ ድጋፍ',
+  'የካይዘን ስልጠና ድጋፍ',
+  'የቴክኖሎጂ ድጋፍ',
+  'የቴክኒካል ድጋፍ',
 ];
 
 const TextStyle gicAmharicStyle = TextStyle(

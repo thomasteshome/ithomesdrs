@@ -18,7 +18,7 @@ class _SignupScreenState extends State<SignupScreen> {
   final _confirmPasswordController = TextEditingController();
   
   String _selectedRole = 'expert'; 
-  String _selectedDept = 'ICT'; 
+  String _selectedDept = 'ከ/ግብርና'; 
   bool _isLoading = false;
   bool _isPasswordVisible = false;
 
@@ -26,7 +26,18 @@ class _SignupScreenState extends State<SignupScreen> {
   final Color accentBlue = const Color(0xFF1976D2);
 
   final List<String> _departments = [
-    "Textile", "Construction", "Automotive", "Manufacturing", "ICT"
+    'ከ/ግብርና',
+    'ኮብል ንጣፍ',
+    'እንጨት',
+    'ልብስ ስፌት',
+    'ዳቦ እና ኬክ',
+    'እንጨት እና ብረታ ብረት',
+    'ንግድ',
+    'አገልግሎት',
+    'ዳቦ ሽያጭ',
+    'ኮንስትራክሽን',
+    'ብሎኬት ማምረት',
+    'ደ/ም/ዝ',
   ];
 
   Future<void> _handleSignup() async {

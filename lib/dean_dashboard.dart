@@ -16,9 +16,6 @@ import 'firestore_safe.dart';
 import 'change_password.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:syncfusion_flutter_charts/charts.dart';
-import 'package:syncfusion_flutter_charts/sparkcharts.dart'; // Optional for sparklines
-import 'package:syncfusion_flutter_charts/charts.dart' hide PieSeries; // This is a trick to reset the link
-import 'dart:math';
 
 /// Departments managed at GIC — used by the Dean's user-creation and
 /// broadcast-targeting forms.
@@ -26,6 +23,31 @@ const List<String> _collegeDepartments = [
   'Construction', 'ICT', 'Electrical', 'Mechanical',
   'Textile', 'Automotive', 'Manufacturing', 'Civil Engineering', 'Other',
 ];
+
+/// The 12 Amharic enterprise sectors used by the Add/Edit Enterprise forms.
+/// Kept as a single source of truth so dropdowns stay consistent.
+const List<String> _enterpriseSectors = [
+  'ከ/ግብርና',
+  'ኮብል ንጣፍ',
+  'እንጨት',
+  'ልብስ ስፌት',
+  'ዳቦ እና ኬክ',
+  'እንጨት እና ብረታ ብረት',
+  'ንግድ',
+  'አገልግሎት',
+  'ዳቦ ሽያጭ',
+  'ኮንስትራክሽን',
+  'ብሎኬት ማምረት',
+  'ደ/ም/ዝ',
+];
+
+/// Returns [value] if it is a valid (trimmed) member of [_enterpriseSectors],
+/// otherwise null — so legacy English values never reach a DropdownButton.
+String? _safeEnterpriseSector(String? raw) {
+  final v = (raw ?? '').trim();
+  if (v.isEmpty) return null;
+  return _enterpriseSectors.contains(v) ? v : null;
+}
 
 /// Dean review states for a submitted field support report.
 const List<String> _reportReviewStatuses = [
@@ -431,7 +453,6 @@ class _DeanDashboardState extends State<DeanDashboard> {
   final _formKey = GlobalKey<FormState>();
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = ""; // To store the current search text
-  String _activeSettingSubPage = "main"; // "main", "regional", "sectors", etc.
   final TextEditingController _woredaController = TextEditingController();
   String _planStatusFilter = 'Pending Dean Review'; // Filter for the Dean's Plan Review tab
   String _scheduleDeptFilter = 'All'; // Filters for the read-only Schedule Overview
@@ -679,8 +700,7 @@ class _DeanDashboardState extends State<DeanDashboard> {
   final femaleCountController = TextEditingController(text: '0');
   final initialCapitalController = TextEditingController();
   final woredaController = TextEditingController();
-  final TextEditingController woredaController0 = TextEditingController();
-  String entDepartment = 'ICT';
+  String? entDepartment;
   // Support-year tracking fields default to the active bottom year tab.
   final supportYearController = TextEditingController(
     text: _selectedSupportYear == allSupportYears
@@ -737,16 +757,14 @@ class _DeanDashboardState extends State<DeanDashboard> {
                   initialValue: entDepartment,
                   decoration: const InputDecoration(
                     labelText: "Owning Department",
+                    hintText: "Select owning department",
                     prefixIcon: Icon(Icons.account_tree_outlined, size: 20),
                   ),
-                  items: const [
-                    DropdownMenuItem(value: 'Textile', child: Text("Textile")),
-                    DropdownMenuItem(value: 'Construction', child: Text("Construction")),
-                    DropdownMenuItem(value: 'Automotive', child: Text("Automotive")),
-                    DropdownMenuItem(value: 'Manufacturing', child: Text("Manufacturing")),
-                    DropdownMenuItem(value: 'ICT', child: Text("ICT")),
+                  items: [
+                    for (final s in _enterpriseSectors)
+                      DropdownMenuItem(value: s, child: Text(s)),
                   ],
-                  onChanged: (v) => setSheetState(() => entDepartment = v ?? 'ICT'),
+                  onChanged: (v) => setSheetState(() => entDepartment = v),
                 ),
                 const SizedBox(height: 10),
                 _pairFields(
@@ -899,7 +917,7 @@ class _DeanDashboardState extends State<DeanDashboard> {
                           'lat': selectedLat, // Saving the picked Latitude
                           'lng': selectedLng, // Saving the picked Longitude
                           'isModel': progressionStatus == gicModelProgression,
-                          'department': entDepartment, // For department-scoped visibility
+                          'department': entDepartment ?? '', // For department-scoped visibility
                           'supportYear': supportYearController.text.trim(),
                           'progressionStatus': progressionStatus,
                           'supportProvided': supportProvided.toList(),
@@ -929,6 +947,7 @@ class _DeanDashboardState extends State<DeanDashboard> {
                           selectedLng = null;
                         });
                         
+                        if (!context.mounted) return;
                         Navigator.pop(context);
                       }
                     },
@@ -1118,6 +1137,8 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
     bool isModel = (data['isModel'] ?? false) == true;
     String progressionStatus =
         isModel ? gicModelProgression : gicProgressionOf(data);
+    final String originalDepartment = (data['department'] ?? '').toString().trim();
+    String? editDepartment = _safeEnterpriseSector(originalDepartment);
     bool isSaving = false;
 
     showDialog(
@@ -1159,6 +1180,20 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
                       _buildField(sectorController, "Sector", Icons.category),
                       _buildField(subSectorController, "Sub Sector", Icons.account_tree),
                       gap: 12,
+                    ),
+                    const SizedBox(height: 14),
+                    DropdownButtonFormField<String>(
+                      initialValue: editDepartment,
+                      isExpanded: true,
+                      decoration: appInputDecoration(
+                        label: "Owning Department",
+                        icon: Icons.account_tree_outlined,
+                      ).copyWith(hintText: "Select owning department"),
+                      items: [
+                        for (final s in _enterpriseSectors)
+                          DropdownMenuItem(value: s, child: Text(s)),
+                      ],
+                      onChanged: (v) => setDialogState(() => editDepartment = v),
                     ),
                     const SizedBox(height: 14),
                     _pairFields(
@@ -1336,6 +1371,7 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
                           'phone': phoneController.text.trim(),
                           'sector': sectorController.text.trim(),
                           'subSector': subSectorController.text.trim(),
+                          'department': editDepartment ?? originalDepartment,
                           'woreda': woredaController.text.trim(),
                           'initialCapital': double.tryParse(initialCapitalController.text.trim()) ?? 0.0,
                           'maleCount': m,
@@ -1358,6 +1394,7 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
                           'updatedAt': FieldValue.serverTimestamp(),
                         });
                         if (!mounted) return;
+                        if (!context.mounted) return;
                         Navigator.pop(dialogContext);
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
@@ -2663,58 +2700,6 @@ Widget _statusChip(String label, Color color) {
     }
   }
 }
-Widget _buildSummaryCards() {
-  return StreamBuilder<QuerySnapshot>(
-    // Stream 1: Fetch Enterprise Registry
-    stream: FirebaseFirestore.instance.collection('enterprises').snapshots(),
-    builder: (context, entSnapshot) {
-      return StreamBuilder<QuerySnapshot>(
-        // Stream 2: Fetch Expert Plans/Reports
-        stream: FirebaseFirestore.instance.collection('expert_plans').snapshots(),
-        builder: (context, planSnapshot) {
-          // --- 1. HANDLE LOADING & ERRORS ---
-          if (entSnapshot.connectionState == ConnectionState.waiting || 
-              planSnapshot.connectionState == ConnectionState.waiting) {
-            return const Center(child: LinearProgressIndicator());
-          }
-
-          if (!entSnapshot.hasData || !planSnapshot.hasData) {
-            return const Text("Data unavailable");
-          }
-
-          // --- 2. CALCULATE DYNAMIC VALUES ---
-          
-          // Total Registered Enterprises
-          int totalEnterprises = entSnapshot.data?.docs.length ?? 0;
-
-          // Completed Tech Transfers (Status: 'Completed')
-          int techTransfers = planSnapshot.data?.docs
-              .where((doc) => docStr(doc, 'status') == 'Completed')
-              .length ?? 0;
-
-          // Staff on Field (Unique experts with 'In Progress' tasks)
-          // The '?? 0' at the end is what solves your compilation error!
-          int activeStaff = planSnapshot.data?.docs
-              .where((doc) => docStr(doc, 'status') == 'In Progress')
-              .map((doc) => (doc.data() as Map<String, dynamic>?)?['expertName'] ?? 'Unknown')
-              .toSet()
-              .length ?? 0;
-
-          // --- 3. RETURN THE UI ---
-          return Row(
-            children: [
-              Expanded(child: _kpiCard("Total Enterprises", totalEnterprises.toString(), Icons.business, Colors.blue)),
-              const SizedBox(width: 20),
-              Expanded(child: _kpiCard("Tech Transfers", techTransfers.toString(), Icons.bolt, Colors.orange)),
-              const SizedBox(width: 20),
-              Expanded(child: _kpiCard("Staff on Field", activeStaff.toString(), Icons.person_pin_circle, Colors.green)),
-            ],
-          );
-        },
-      );
-    },
-  );
-}
 void _deleteStaff(String docId, String name) {
   showDialog(
     context: context,
@@ -2736,6 +2721,7 @@ void _deleteStaff(String docId, String name) {
           colors: const [Color(0xFFF87171), Color(0xFFDC2626)],
           onPressed: () async {
             await FirebaseFirestore.instance.collection('users').doc(docId).delete();
+            if (!context.mounted) return;
             Navigator.pop(context);
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(content: Text("$name removed successfully")),
@@ -2777,6 +2763,7 @@ void _editStaff(DocumentSnapshot doc) {
               'name': nameController.text,
               'department': deptController.text,
             });
+            if (!context.mounted) return;
             Navigator.pop(context);
           },
         ),
@@ -2813,9 +2800,6 @@ Widget _chartContainer(String title, Widget chart) {
     ),
   );
 }
-  Widget _buildWelcomeScreen() {
-    return const Center(child: Text("Welcome to GIC EFOMIS", style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)));
-  }
 Widget _buildSupportReportsView() {
   final bool narrow =
       MediaQuery.sizeOf(context).width < AppPalette.mobileBreakpoint;
@@ -6196,6 +6180,7 @@ void _showAddStaffDialog(BuildContext context) {
                       });
                       if (dialogContext.mounted) Navigator.pop(dialogContext);
                       if (!mounted) return;
+                      if (!context.mounted) return;
                       final roleLabel =
                           role == 'dean'
                               ? 'Dean'
@@ -6461,35 +6446,6 @@ Future<bool> _sendBroadcast({
   }
 }
 
-Widget _staffRow(String name, int active, int done) {
-  double progress = (active + done) == 0 ? 0 : done / (active + done);
-
-  return Container(
-    padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 20),
-    decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade200))),
-    child: Row(
-      children: [
-        Expanded(child: Text(name, style: const TextStyle(fontWeight: FontWeight.w600))),
-        Expanded(child: Chip(label: Text("$active Active"), backgroundColor: Colors.orange.shade50)),
-        Expanded(child: Text("$done Tasks")),
-        Expanded(
-          child: LinearProgressIndicator(
-            value: progress,
-            backgroundColor: Colors.grey.shade200,
-            color: Colors.green,
-          ),
-        ),
-        ElevatedButton(
-          onPressed: () { /* TODO: Navigate to detail view */ },
-          style: ElevatedButton.styleFrom(backgroundColor: Colors.blue.shade700),
-          child: const Text("Details"),
-        ),
-      ],
-    ),
-  );
-}
-
-// ==================== SCHEDULE OVERVIEW (read-only — Dean) ====================
 Widget _buildScheduleOverviewView() {
   final bool narrow = MediaQuery.sizeOf(context).width < 700;
   return Container(
@@ -6693,7 +6649,7 @@ Widget _buildSettingsView() {
               subtitle: "Edit Woredas & Kebeles",
               icon: Icons.map_rounded,
               color: Colors.blue,
-              onTap: () => setState(() => _activeSettingSubPage = "regional"),
+              onTap: () => _showComingSoon("Regional Data"),
             ),
             _settingsTile(
               title: "Sector Categories",
@@ -6716,12 +6672,12 @@ Widget _buildSettingsView() {
               color: Colors.purple,
               onTap: () async {
                 final changed = await showChangePasswordDialog(context);
-                if (changed && context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
+                if (!changed) return;
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(
                         content: Text("Password updated successfully.")),
                   );
-                }
               },
             ),
           ],
@@ -6774,18 +6730,6 @@ void _showComingSoon(String feature) {
   );
 }
 
-Widget _settingsCard({required String title, required String subtitle, required IconData icon, required VoidCallback onTap}) {
-  return Card(
-    margin: const EdgeInsets.only(bottom: 15),
-    child: ListTile(
-      leading: Icon(icon, color: Colors.blue.shade800),
-      title: Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
-      subtitle: Text(subtitle),
-      trailing: const Icon(Icons.chevron_right),
-      onTap: onTap,
-    ),
-  );
-}
 Widget _buildWoredaBarChart(List<QueryDocumentSnapshot> docs) {
   // 1. Group data by Woreda
   Map<String, int> counts = {};
@@ -6815,39 +6759,6 @@ Widget _buildWoredaBarChart(List<QueryDocumentSnapshot> docs) {
     ],
   );
 }
-Widget _buildStatusBadge(String status, DocumentSnapshot doc) {
-    Color color;
-    switch (status) {
-      case 'Resolved': color = Colors.green; break;
-      case 'In Progress': color = Colors.orange; break;
-      default: color = Colors.blueGrey;
-    }
-
-    return PopupMenuButton<String>(
-      onSelected: (value) => doc.reference.update({'status': value}),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        decoration: BoxDecoration(
-          color: color.withValues(alpha: 0.1),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: color),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(status, style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 12)),
-            const Icon(Icons.arrow_drop_down, size: 16),
-          ],
-        ),
-      ),
-      itemBuilder: (context) => [
-        const PopupMenuItem(value: 'In Progress', child: Text("Mark In Progress")),
-        const PopupMenuItem(value: 'Resolved', child: Text("Mark Resolved")),
-        const PopupMenuItem(value: 'Dismissed', child: Text("Dismiss")),
-      ],
-    );
-  }
-
 Widget _buildGISMapView() {
   final bool narrow = MediaQuery.sizeOf(context).width < 700;
   return Container(

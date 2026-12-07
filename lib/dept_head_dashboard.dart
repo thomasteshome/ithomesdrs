@@ -2212,6 +2212,7 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
             colors: const [Color(0xFFF87171), Color(0xFFDC2626)],
             onPressed: () async {
               await doc.reference.delete();
+              if (!context.mounted) return;
               Navigator.pop(context);
               if (!mounted) return;
               ScaffoldMessenger.of(context).showSnackBar(
@@ -3337,6 +3338,7 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
                           'updatedAt': FieldValue.serverTimestamp(),
                         });
                         if (!mounted) return;
+                        if (!context.mounted) return;
                         Navigator.pop(dialogContext);
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(

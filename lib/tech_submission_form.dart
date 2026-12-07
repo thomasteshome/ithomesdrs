@@ -61,9 +61,11 @@ class _TechSubmissionFormState extends State<TechSubmissionForm> {
         Navigator.pop(context);
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text("Submission Error: $e")),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("Submission Error: $e")),
+        );
+      }
     } finally {
       if (mounted) setState(() => _isSubmitting = false);
     }
