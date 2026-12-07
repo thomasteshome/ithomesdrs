@@ -27,7 +27,7 @@ class SettingsDrawer extends StatelessWidget {
         children: [
           // User Header
           UserAccountsDrawerHeader(
-            backgroundColor: gofaBlue,
+            decoration: BoxDecoration(color: gofaBlue),
             currentAccountPicture: const CircleAvatar(
               backgroundColor: Colors.white,
               child: Icon(Icons.person, size: 40, color: Color(0xFF1A237E)),

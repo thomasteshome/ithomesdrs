@@ -10,6 +10,8 @@ import 'package:syncfusion_flutter_charts/charts.dart';
 import 'widgets/dept_head_sidebar.dart';
 import 'widgets/app_ui.dart';
 import 'widgets/notification_bell.dart';
+import 'widgets/support_year_registry.dart';
+import 'enterprise_reports.dart';
 import 'notification_service.dart';
 import 'validators.dart';
 import 'pdf_reports.dart';
@@ -49,10 +51,11 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
       TextEditingController();
   String _contactsQuery = '';
 
-  // Enterprise registry scope: 'dept' (this department only) or
-  // 'all' (college-wide, read-only). Enterprise records are managed
-  // centrally by the Dean — Department Heads never add them.
-  String _enterpriseScope = 'dept';
+  // Enterprise registry: records are always scoped to this Department Head's
+  // own department and grouped by the Ethiopian (ዓ.ም) year support started.
+  String _selectedSupportYear = gicCurrentSupportYear().toString();
+  final Set<String> _customSupportYears = <String>{};
+  final Set<String> _deletedSupportYears = <String>{};
 
   // Controllers for the Broadcast Tool
   final TextEditingController _subjectController = TextEditingController();
@@ -61,7 +64,9 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
   @override
   void initState() {
     super.initState();
+    _selectedSupportYear = gicCurrentSupportYear().toString();
     _loadMyProfile();
+    _loadSupportYearConfig();
   }
 
   @override
@@ -1761,7 +1766,7 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
           title: const Text("Edit User", textAlign: TextAlign.center),
           content: SizedBox(
-            width: 400,
+            width: AppPalette.dialogWidth(context, max: 400),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -2309,7 +2314,7 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
             ],
           ),
           content: SizedBox(
-            width: 520,
+            width: AppPalette.dialogWidth(context, max: 520),
             child: FutureBuilder<Map<String, List<Map<String, dynamic>>>>(
               future: optionsFuture,
               builder: (context, opts) {
@@ -2915,14 +2920,518 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
     );
   }
 
-  // ============ ENTERPRISE REGISTRY TAB (shared 'enterprises' collection — dept or college-wide) ============
+  // ============ ENTERPRISE REGISTRY TAB (shared 'enterprises' collection, scoped to this department) ============
 
-  // Export the enterprise registry to Excel — same layout & fields as the
-  // Dean's export, following the active view scope (department or all college).
-  Future<void> _exportDeptEnterprises() async {
+  // All year tabs available to this Department Head: years found on the
+  // department's records, years added via the "+" tab, and the current year.
+  List<String> _supportYearsFrom(Iterable<DocumentSnapshot> docs) {
+    final years = <String>{
+      gicCurrentSupportYear().toString(),
+      ..._customSupportYears,
+    };
+    for (final doc in docs) {
+      final data = doc.data() as Map<String, dynamic>?;
+      final year = gicNormalizeYear(data?['supportYear']);
+      if (year.isNotEmpty) years.add(year);
+    }
+    years.removeAll(_deletedSupportYears);
+    final list = years.toList()..sort((a, b) => b.compareTo(a));
+    return list;
+  }
+
+  Future<void> _loadSupportYearConfig() async {
+    final config = await SupportYearConfig.load();
+    if (!mounted) return;
+    setState(() {
+      _customSupportYears.addAll(config.customYears);
+      _deletedSupportYears.addAll(config.deletedYears);
+    });
+  }
+
+  Future<void> _saveSupportYearConfig() => SupportYearConfig(
+        customYears: _customSupportYears,
+        deletedYears: _deletedSupportYears,
+      ).save();
+
+  Future<void> _addSupportYear(List<String> existingYears) async {
+    final year = await showAddSupportYearDialog(context,
+        existingYears: existingYears);
+    if (year == null || !mounted) return;
+    setState(() {
+      _customSupportYears.add(year);
+      _deletedSupportYears.remove(year);
+      _selectedSupportYear = year;
+    });
+    await _saveSupportYearConfig();
+  }
+
+  Future<void> _editSupportYear(
+      String year, List<String> existingYears) async {
+    final updated = await showEditSupportYearDialog(
+      context,
+      currentYear: year,
+      existingYears: existingYears,
+    );
+    if (updated == null || updated == year || !mounted) return;
+    setState(() {
+      if (_customSupportYears.remove(year)) {
+        _customSupportYears.add(updated);
+      }
+      _deletedSupportYears.remove(updated);
+      // Keep the edited year selected under its new value.
+      if (_selectedSupportYear == year) _selectedSupportYear = updated;
+    });
+    await _saveSupportYearConfig();
+    await renameSupportYearRecords(year, updated);
+  }
+
+  Future<void> _deleteSupportYear(String year) async {
+    final confirmed = await showDeleteSupportYearDialog(context, year: year);
+    if (!confirmed || !mounted) return;
+    setState(() {
+      _customSupportYears.remove(year);
+      // Hide the tab even when records still reference the year.
+      _deletedSupportYears.add(year);
+      if (_selectedSupportYear == year) {
+        _selectedSupportYear = allSupportYears;
+      }
+    });
+    await _saveSupportYearConfig();
+  }
+
+  // Open the dynamic report generator, always scoped to this Department Head's
+  // own department.
+  void _openEnterpriseReports(List<DocumentSnapshot> docs,
+      {Map<String, dynamic>? initialData, String? initialId}) {
+    final user = FirebaseAuth.instance.currentUser;
+    final String displayName =
+        _myName.trim().isNotEmpty ? _myName.trim() : (user?.email ?? '');
+    showEnterpriseReportGenerator(
+      context,
+      enterprises: docs
+          .map((d) => ReportEnterprise(
+              id: d.id,
+              data: (d.data() as Map<String, dynamic>?) ?? const <String, dynamic>{}))
+          .toList(),
+      activeSupportYear: _selectedSupportYear == allSupportYears
+          ? gicCurrentSupportYear().toString()
+          : _selectedSupportYear,
+      availableYears: _supportYearsFrom(docs),
+      lockedDepartment: _myDepartment.isEmpty ? null : _myDepartment,
+      initialEnterprise: initialData == null
+          ? null
+          : ReportEnterprise(id: initialId ?? '', data: initialData),
+      preparedByName: displayName.isEmpty ? 'Department Head' : displayName,
+      preparedByRole: 'Department Head',
+      preparedByDepartment:
+          _myDepartment.isEmpty ? 'Unassigned' : _myDepartment,
+    );
+  }
+
+  Map<String, dynamic> _auditEntry(String field, String from, String to) {
+    return {
+      'field': field,
+      'from': from,
+      'to': to,
+      'by': FirebaseAuth.instance.currentUser?.email ?? _myName,
+      'at': Timestamp.now(),
+    };
+  }
+
+  Future<void> _toggleModel(
+      DocumentSnapshot doc, Map<String, dynamic> data) async {
+    final bool oldModel = (data['isModel'] ?? false) == true;
+    final bool newModel = !oldModel;
+    final String current = gicProgressionOf(data);
+    final String next = newModel
+        ? gicModelProgression
+        : (current == gicModelProgression ? gicActiveProgression : current);
+    await doc.reference.update({
+      'isModel': newModel,
+      'progressionStatus': next,
+      'updatedBy': FirebaseAuth.instance.currentUser?.email ?? _myName,
+      'auditHistory': FieldValue.arrayUnion([
+        _auditEntry('modelStatus', oldModel ? 'Model' : 'Standard',
+            newModel ? 'Model' : 'Standard'),
+        if (next != current) _auditEntry('progressionStatus', current, next),
+      ]),
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  // Active Support Year vs. the previous year (enterprises, operators, models).
+  Widget? _buildYearComparison(List<DocumentSnapshot> deptDocs) {
+    final int? active = int.tryParse(_selectedSupportYear);
+    if (active == null) return null;
+    final String previous = (active - 1).toString();
+
+    List<DocumentSnapshot> forYear(String year) => deptDocs
+        .where((d) =>
+            gicNormalizeYear(
+                (d.data() as Map<String, dynamic>?)?['supportYear']) ==
+            year)
+        .toList();
+
+    int maleOf(List<DocumentSnapshot> docs) => docs.fold(
+        0,
+        (acc, d) =>
+            acc +
+            (((d.data() as Map<String, dynamic>?)?['maleCount'] as num?)
+                    ?.toInt() ??
+                0));
+    int femaleOf(List<DocumentSnapshot> docs) => docs.fold(
+        0,
+        (acc, d) =>
+            acc +
+            (((d.data() as Map<String, dynamic>?)?['femaleCount'] as num?)
+                    ?.toInt() ??
+                0));
+    int modelOf(List<DocumentSnapshot> docs) => docs
+        .where((d) => (d.data() as Map<String, dynamic>?)?['isModel'] == true)
+        .length;
+
+    try {
+      final current = forYear(active.toString());
+      final prior = forYear(previous);
+      final int cMale = maleOf(current);
+      final int cFemale = femaleOf(current);
+      final int pMale = maleOf(prior);
+      final int pFemale = femaleOf(prior);
+      return SupportYearComparisonStrip(
+        activeYear: active.toString(),
+        previousYear: previous,
+        enterprises: current.length,
+        previousEnterprises: prior.length,
+        male: cMale,
+        previousMale: pMale,
+        female: cFemale,
+        previousFemale: pFemale,
+        total: cMale + cFemale,
+        previousTotal: pMale + pFemale,
+        model: modelOf(current),
+        previousModel: modelOf(prior),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Update how a department enterprise is progressing (ቆይታ). Enterprise
+  // records stay department-owned; the support year and progression are the
+  // fields a Department Head keeps current.
+  void _showUpdateProgressDialog(
+      DocumentSnapshot doc, Map<String, dynamic> data) {
+    final editFormKey = GlobalKey<FormState>();
+    final supportYearController = TextEditingController(
+      text: gicNormalizeYear(data['supportYear']).isEmpty
+          ? (_selectedSupportYear == allSupportYears
+              ? gicCurrentSupportYear().toString()
+              : _selectedSupportYear)
+          : gicNormalizeYear(data['supportYear']),
+    );
+    final currentCapitalController =
+        TextEditingController(text: (data['currentCapital'] ?? '').toString());
+    final remarksController =
+        TextEditingController(text: (data['followUpRemarks'] ?? '').toString());
+    final Set<String> supportProvided = gicSupportTags(data).toSet();
+    DateTime? lastFollowUp = gicFollowUpDate(data);
+    bool isModel = (data['isModel'] ?? false) == true;
+    String progressionStatus =
+        isModel ? gicModelProgression : gicProgressionOf(data);
+    bool isSaving = false;
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: Row(
+            children: [
+              IconBubble(icon: Icons.trending_up_rounded, color: AppPalette.teal, size: 38),
+              const SizedBox(width: 12),
+              const Expanded(
+                child: Text("Update Progress",
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: AppPalette.dialogWidth(context, max: 440),
+            child: SingleChildScrollView(
+              child: Form(
+                key: editFormKey,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text((data['entName'] ?? 'Enterprise').toString(),
+                        style: const TextStyle(
+                            fontSize: 15, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 14),
+                    TextFormField(
+                      controller: supportYearController,
+                      keyboardType: TextInputType.number,
+                      decoration: appInputDecoration(
+                          label: "Support Year (ዓ.ም)",
+                          icon: Icons.calendar_month_rounded),
+                      validator: (v) => requiredField(v),
+                    ),
+                    const SizedBox(height: 14),
+                    DropdownButtonFormField<String>(
+                      initialValue: gicProgressionStatuses.contains(progressionStatus)
+                          ? progressionStatus
+                          : gicActiveProgression,
+                      isExpanded: true,
+                      decoration: appInputDecoration(
+                          label: "Progression Status (ቆይታ)",
+                          icon: Icons.timeline_rounded),
+                      items: [
+                        for (final s in gicProgressionStatuses)
+                          DropdownMenuItem(
+                            value: s,
+                            child: Text(s,
+                                overflow: TextOverflow.ellipsis,
+                                style: gicAmharicStyle.copyWith(fontSize: 13)),
+                          ),
+                      ],
+                      onChanged: (v) => setDialogState(() {
+                        progressionStatus = v ?? gicActiveProgression;
+                        if (progressionStatus == gicModelProgression) {
+                          isModel = true;
+                        }
+                      }),
+                    ),
+                    const SizedBox(height: 14),
+                    Text("Support Provided",
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.blueGrey.shade700)),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        for (final option in gicSupportProvidedOptions)
+                          FilterChip(
+                            label: Text(option, style: const TextStyle(fontSize: 12)),
+                            selected: supportProvided.contains(option),
+                            onSelected: (sel) => setDialogState(() {
+                              if (sel) {
+                                supportProvided.add(option);
+                              } else {
+                                supportProvided.remove(option);
+                              }
+                            }),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    TextFormField(
+                      controller: currentCapitalController,
+                      keyboardType: TextInputType.number,
+                      decoration: appInputDecoration(
+                          label: "Current Capital / Avg. Monthly Income (ETB) — optional",
+                          icon: Icons.trending_up),
+                    ),
+                    const SizedBox(height: 12),
+                    InkWell(
+                      onTap: () async {
+                        final picked = await showDatePicker(
+                          context: dialogContext,
+                          initialDate: lastFollowUp ?? DateTime.now(),
+                          firstDate: DateTime(2015),
+                          lastDate: DateTime(DateTime.now().year + 2),
+                        );
+                        if (picked != null) setDialogState(() => lastFollowUp = picked);
+                      },
+                      child: InputDecorator(
+                        decoration: const InputDecoration(
+                          labelText: "Last Follow-Up Date",
+                          prefixIcon: Icon(Icons.event_available_outlined, size: 20),
+                        ),
+                        child: Text(
+                          lastFollowUp == null ? 'Select date (optional)' : gicFormatDate(lastFollowUp),
+                          style: TextStyle(fontSize: 14, color: lastFollowUp == null ? Colors.blueGrey : Colors.black87),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: remarksController,
+                      maxLines: 2,
+                      decoration: appInputDecoration(
+                          label: "Follow-Up Remarks", icon: Icons.notes_rounded),
+                    ),
+                    const SizedBox(height: 10),
+                    Container(
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.amber.withValues(alpha: 0.3)),
+                      ),
+                      child: SwitchListTile(
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                        dense: true,
+                        activeThumbColor: Colors.amber,
+                        title: const Text("Model Enterprise Status",
+                            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+                        value: isModel,
+                        onChanged: (v) => setDialogState(() {
+                          isModel = v;
+                          if (v) {
+                            progressionStatus = gicModelProgression;
+                          } else if (progressionStatus == gicModelProgression) {
+                            progressionStatus = gicActiveProgression;
+                          }
+                        }),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: isSaving ? null : () => Navigator.pop(dialogContext),
+              child: const Text("Cancel", style: TextStyle(color: Colors.blueGrey)),
+            ),
+            GradientButton(
+              label: isSaving ? "Saving..." : "Save Progress",
+              icon: Icons.save_rounded,
+              width: 165,
+              height: 44,
+              fontSize: 13,
+              onPressed: isSaving
+                  ? null
+                  : () async {
+                      if (!(editFormKey.currentState?.validate() ?? false)) return;
+                      setDialogState(() => isSaving = true);
+                      try {
+                        final String newProgression =
+                            isModel ? gicModelProgression : progressionStatus;
+                        final bool oldModel = (data['isModel'] ?? false) == true;
+                        final List<Map<String, dynamic>> audit = [];
+                        if (newProgression != gicProgressionOf(data)) {
+                          audit.add(_auditEntry('progressionStatus',
+                              gicProgressionOf(data), newProgression));
+                        }
+                        if (isModel != oldModel) {
+                          audit.add(_auditEntry('modelStatus',
+                              oldModel ? 'Model' : 'Standard',
+                              isModel ? 'Model' : 'Standard'));
+                        }
+                        await doc.reference.update({
+                          'supportYear': supportYearController.text.trim(),
+                          'progressionStatus': newProgression,
+                          'isModel': isModel,
+                          'supportProvided': supportProvided.toList(),
+                          'currentCapital': currentCapitalController.text.trim().isEmpty
+                              ? null
+                              : double.tryParse(currentCapitalController.text.trim()),
+                          'lastFollowUp': lastFollowUp == null
+                              ? null
+                              : Timestamp.fromDate(lastFollowUp!),
+                          'followUpRemarks': remarksController.text.trim(),
+                          'updatedBy':
+                              FirebaseAuth.instance.currentUser?.email ?? _myName,
+                          if (audit.isNotEmpty) 'auditHistory': FieldValue.arrayUnion(audit),
+                          'updatedAt': FieldValue.serverTimestamp(),
+                        });
+                        if (!mounted) return;
+                        Navigator.pop(dialogContext);
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                                "${data['entName'] ?? 'Enterprise'} progress updated."),
+                            behavior: SnackBarBehavior.floating,
+                            backgroundColor: const Color(0xFF16A34A),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12)),
+                          ),
+                        );
+                      } catch (e) {
+                        if (!mounted) return;
+                        setDialogState(() => isSaving = false);
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text("Update failed: $e"),
+                            behavior: SnackBarBehavior.floating,
+                            backgroundColor: const Color(0xFFDC2626),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12)),
+                          ),
+                        );
+                      }
+                    },
+            ),
+          ],
+        ),
+      ),
+    ).whenComplete(() {
+      supportYearController.dispose();
+      currentCapitalController.dispose();
+      remarksController.dispose();
+    });
+  }
+
+  Future<void> _confirmDeleteEnterprise(
+      DocumentSnapshot doc, Map<String, dynamic> data) async {
+    final String name = (data['entName'] ?? 'this enterprise').toString();
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text("Delete Enterprise?",
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+        content: Text(
+          'Are you sure you want to delete "$name" from the registry?\n\n'
+          'This will permanently remove the enterprise record. This action cannot be undone.',
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 13.5, height: 1.5),
+        ),
+        actionsAlignment: MainAxisAlignment.center,
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text("Cancel", style: TextStyle(color: Colors.blueGrey)),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFDC2626),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+            ),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            icon: const Icon(Icons.delete_rounded, size: 18),
+            label: const Text("Delete"),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await doc.reference.delete();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("$name deleted from the registry.")),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("Delete failed: $e")),
+      );
+    }
+  }
+
+  // Export this department's enterprise registry — only the records of the
+  // active support-year tab, following the selected bottom year tab.
+  Future<void> _exportDeptEnterprises({String? supportYear}) async {
     var excel = ex.Excel.createExcel();
     ex.Sheet sheetObject = excel['Enterprise_Report'];
     excel.delete('Sheet1');
+
+    final String yearFilter = supportYear ?? _selectedSupportYear;
 
     List<ex.CellValue> headers = [
       ex.TextCellValue("LMIS #"),
@@ -2936,17 +3445,26 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
       ex.TextCellValue("Female"),
       ex.TextCellValue("Total"),
       ex.TextCellValue("Department"),
+      ex.TextCellValue("Support Year"),
+      ex.TextCellValue("Progression Status"),
+      ex.TextCellValue("Location"),
+      ex.TextCellValue("Support Provided"),
+      ex.TextCellValue("Current Capital"),
+      ex.TextCellValue("Last Follow-Up"),
+      ex.TextCellValue("Follow-Up Remarks"),
     ];
     sheetObject.appendRow(headers);
 
     final snapshot =
         await FirebaseFirestore.instance.collection('enterprises').get();
-    // Export whatever scope is active: this department or all college.
+    // Department Heads always export their own department's records.
     final docs = snapshot.docs.where((d) {
-      if (_enterpriseScope == 'all') return true;
-      return _deptMatches(
-          ((d.data() as Map<String, dynamic>?)?['department'] ?? '').toString(),
-          _myDepartment);
+      final data = d.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+      if (!_deptMatches((data['department'] ?? '').toString(), _myDepartment)) {
+        return false;
+      }
+      return yearFilter == allSupportYears ||
+          gicNormalizeYear(data['supportYear']) == yearFilter;
     }).toList();
 
     for (var doc in docs) {
@@ -2963,15 +3481,21 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
         ex.IntCellValue(data['femaleCount'] ?? 0),
         ex.IntCellValue(data['totalCount'] ?? 0),
         ex.TextCellValue(data['department'] ?? _myDepartment),
+        ex.TextCellValue(gicNormalizeYear(data['supportYear'])),
+        ex.TextCellValue(gicProgressionOf(data)),
+        ex.TextCellValue("${data['lat'] ?? ''}, ${data['lng'] ?? ''}"),
+        ex.TextCellValue(gicSupportTags(data).join(', ')),
+        ex.TextCellValue(formatInitialCapital(data['currentCapital'])),
+        ex.TextCellValue(gicFormatDate(data['lastFollowUp'])),
+        ex.TextCellValue((data['followUpRemarks'] ?? '').toString()),
       ]);
     }
 
     final fileBytes = excel.save();
     if (fileBytes != null) {
       await FileSaver.instance.saveFile(
-        name: _enterpriseScope == 'all'
-            ? "GIC_All_College_Enterprise_Registry"
-            : "GIC_${_myDepartment.isEmpty ? 'Department' : _myDepartment}_Enterprise_Registry",
+        name:
+            "GIC_${_myDepartment.isEmpty ? 'Department' : _myDepartment}_Enterprise_Registry_$yearFilter",
         bytes: Uint8List.fromList(fileBytes),
         ext: "xlsx",
         mimeType: MimeType.microsoftExcel,
@@ -2987,7 +3511,7 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: Text(data['entName'] ?? "Enterprise Details"),
         content: SizedBox(
-          width: 400,
+          width: AppPalette.dialogWidth(context, max: 400),
           child: SingleChildScrollView(
             child: Column(
               children: [
@@ -3007,6 +3531,33 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
                 _detailRow("Initial Capital",
                     formatInitialCapital(data['initialCapital']),
                     isBold: true),
+                const Divider(),
+                _detailRow("Owning Department",
+                    (data['department'] ?? 'N/A').toString()),
+                _detailRow(
+                    "Support Year",
+                    gicNormalizeYear(data['supportYear']).isEmpty
+                        ? 'N/A'
+                        : '${gicNormalizeYear(data['supportYear'])} ዓ.ም'),
+                _detailRow("Progression Status", gicProgressionOf(data),
+                    isBold: true),
+                _detailRow("Model Enterprise", (data['isModel'] == true) ? 'Yes' : 'No'),
+                if (gicSupportTags(data).isNotEmpty)
+                  _detailRow("Support Provided", gicSupportTags(data).join(', ')),
+                _detailRow("Current Capital", formatInitialCapital(data['currentCapital'])),
+                _detailRow("Last Follow-Up", gicFormatDate(data['lastFollowUp'])),
+                if ((data['followUpRemarks'] ?? '').toString().isNotEmpty)
+                  _detailRow("Follow-Up Remarks", data['followUpRemarks'].toString()),
+                if (gicAuditHistory(data).isNotEmpty) ...[
+                  const Divider(),
+                  _detailRow("Audit Trail", '${gicAuditHistory(data).length} change(s)', isBold: true),
+                  for (final entry in gicAuditHistory(data).reversed.take(3))
+                    _detailRow(
+                      (entry['field'] ?? 'update').toString(),
+                      '${entry['from'] ?? '—'} → ${entry['to'] ?? '—'} · '
+                      '${entry['by'] ?? 'unknown'} · ${gicFormatDate(entry['at'])}',
+                    ),
+                ],
               ],
             ),
           ),
@@ -3020,11 +3571,16 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
     );
   }
 
-  // The Dean's exact table design, scoped to this Dept Head's own department.
+  // The enterprise registry, grouped by support year and scoped to this
+  // Department Head's own department (records are managed centrally by the
+  // Dean, with progress updated here).
   Widget _buildEnterpriseContactsView() {
+    final bool narrow =
+        MediaQuery.sizeOf(context).width < AppPalette.mobileBreakpoint;
+    final double gutter = AppPalette.pageGutter(context);
     return Container(
-      margin: const EdgeInsets.all(30),
-      padding: const EdgeInsets.all(25),
+      margin: EdgeInsets.all(gutter),
+      padding: EdgeInsets.all(narrow ? 16 : 25),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(15),
@@ -3041,10 +3597,10 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              const Text("Enterprise Registry",
-                  style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+              Text("Enterprise Registry",
+                  style: TextStyle(fontSize: narrow ? 19 : 22, fontWeight: FontWeight.bold)),
               SizedBox(
-                width: 300,
+                width: narrow ? double.infinity : 300,
                 child: TextField(
                   controller: _contactsSearchController,
                   decoration: InputDecoration(
@@ -3071,44 +3627,9 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
           ),
           const SizedBox(height: 16),
 
-          // --- SCOPE TOGGLE: department-only vs college-wide read-only ---
-          Row(
-            children: [
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(
-                    value: 'dept',
-                    label: Text("My Department"),
-                    icon: Icon(Icons.account_tree_outlined, size: 17),
-                  ),
-                  ButtonSegment(
-                    value: 'all',
-                    label: Text("All College (Read Only)"),
-                    icon: Icon(Icons.public, size: 17),
-                  ),
-                ],
-                selected: {_enterpriseScope},
-                onSelectionChanged: (s) =>
-                    setState(() => _enterpriseScope = s.first),
-                showSelectedIcon: false,
-                style: const ButtonStyle(visualDensity: VisualDensity.compact),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Text(
-                  _enterpriseScope == 'all'
-                      ? "Read-only view of every enterprise registered by the Dean."
-                      : (_myDepartment.isEmpty
-                          ? "Enterprises owned by your department — managed centrally by the Dean."
-                          : "Enterprises owned by $_myDepartment — managed centrally by the Dean."),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: Colors.grey.shade600, fontSize: 12.5),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 20),
+          // --- DYNAMIC YEAR REPORT BANNER ---
+          SupportYearReportBanner(selectedYear: _selectedSupportYear),
+          const SizedBox(height: 16),
 
           // --- FILTERED DATA TABLE ---
           Expanded(
@@ -3118,11 +3639,8 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
                   .orderBy('timestamp', descending: true)
                   .snapshots(),
               builder: (context, snapshot) {
-                // The department-only view needs a department on the profile;
-                // the college-wide view works for everyone.
-                if (_enterpriseScope == 'dept' &&
-                    _deptLoaded &&
-                    _myDepartment.isEmpty) {
+                // Department Heads only see their own department's records.
+                if (_deptLoaded && _myDepartment.isEmpty) {
                   return const Center(
                     child: Text(
                       "No department is assigned to your profile yet.\n"
@@ -3137,18 +3655,26 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
                   return const Center(child: CircularProgressIndicator());
                 }
 
-                // Same collection & schema as the Dean — one source of truth.
-                // Scoped client-side with case-insensitive, trimmed matching,
-                // or shown college-wide when the "All College" view is active.
-                final deptDocs = snapshot.data!.docs.where((d) {
-                  if (_enterpriseScope == 'all') return true;
+                final allDocs = snapshot.data!.docs;
+                final years = _supportYearsFrom(allDocs);
+
+                final deptDocs = allDocs.where((d) {
                   return _deptMatches(
                       ((d.data() as Map<String, dynamic>?)?['department'] ?? '')
                           .toString(),
                       _myDepartment);
                 }).toList();
 
-                final filteredDocs = deptDocs.where((doc) {
+                final yearDocs = _selectedSupportYear == allSupportYears
+                    ? deptDocs
+                    : deptDocs.where((d) {
+                        final data =
+                            d.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+                        return gicNormalizeYear(data['supportYear']) ==
+                            _selectedSupportYear;
+                      }).toList();
+
+                final filteredDocs = yearDocs.where((doc) {
                   final data = doc.data() as Map<String, dynamic>;
                   final name = (data['entName'] ?? "").toString().toLowerCase();
                   final lmis = (data['lmis'] ?? "").toString().toLowerCase();
@@ -3156,142 +3682,121 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
                       lmis.contains(_contactsQuery);
                 }).toList();
 
+                final Widget? yearComparison = _buildYearComparison(deptDocs);
+
                 return Column(
                   children: [
+                    if (yearComparison != null) yearComparison,
                     Expanded(
                       child: filteredDocs.isEmpty
-                          ? Center(
-                              child: Text(
-                                _enterpriseScope == 'all'
-                                    ? "No enterprises registered in the college registry yet."
-                                    : (_contactsQuery.isEmpty
-                                        ? "No enterprises registered in the $_myDepartment department yet.\nEnterprise records are added by the Dean."
-                                        : "No enterprises found matching '$_contactsQuery'"),
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                    color: Colors.grey.shade600,
-                                    fontSize: 15,
-                                    height: 1.5),
-                              ),
+                          ? EnterpriseRegistryEmptyState(
+                              title: _contactsQuery.isNotEmpty
+                                  ? "No enterprises found matching '$_contactsQuery'"
+                                  : "No enterprises found for $_myDepartment"
+                                      "${_selectedSupportYear == allSupportYears ? '' : ' in $_selectedSupportYear ዓ.ም'} yet.",
+                              subtitle:
+                                  "Try another year tab, or clear the search. Enterprise records are added by the Dean.",
+                              actions: [
+                                if (_contactsQuery.isNotEmpty)
+                                  OutlinedButton.icon(
+                                    onPressed: () {
+                                      _contactsSearchController.clear();
+                                      setState(() => _contactsQuery = "");
+                                    },
+                                    icon: const Icon(Icons.clear, size: 16),
+                                    label: const Text("Clear Search"),
+                                  ),
+                                if (_selectedSupportYear != allSupportYears)
+                                  OutlinedButton.icon(
+                                    onPressed: () => setState(
+                                        () => _selectedSupportYear = allSupportYears),
+                                    icon: const Icon(Icons.calendar_view_month, size: 16),
+                                    label: const Text("View All Years"),
+                                  ),
+                              ],
                             )
-                          : SingleChildScrollView(
-                              scrollDirection: Axis.vertical,
-                              child: SingleChildScrollView(
-                                scrollDirection: Axis.horizontal,
-                                child: DataTable(
-                                  columns: [
-                                    const DataColumn(label: Text("LMIS #")),
-                                    const DataColumn(label: Text("Name")),
-                                    const DataColumn(label: Text("Sector")),
-                                    if (_enterpriseScope == 'all')
-                                      const DataColumn(
-                                          label: Text("Department")),
-                                    const DataColumn(label: Text("Model?")),
-                                    const DataColumn(label: Text("Actions")),
-                                  ],
-                                  rows: filteredDocs.map((doc) {
-                                    final data =
-                                        doc.data() as Map<String, dynamic>;
-                                    final bool isModel =
-                                        data['isModel'] ?? false;
-                                    final String phone =
-                                        (data['phone'] ?? '').toString();
-                                    final String email =
-                                        (data['email'] ?? '').toString();
-                                    return DataRow(cells: [
-                                      DataCell(Text(data['lmis'] ?? "")),
-                                      DataCell(Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Flexible(
-                                              child:
-                                                  Text(data['entName'] ?? "")),
-                                          if (isModel) ...[
-                                            const SizedBox(width: 8),
-                                            _entBadge("Model Enterprise",
-                                                Colors.amber),
-                                          ],
-                                        ],
-                                      )),
-                                      DataCell(Text(data['sector'] ?? "")),
-                                      if (_enterpriseScope == 'all')
-                                        DataCell(Text(
-                                          (data['department'] ?? '—')
-                                              .toString(),
-                                          style: const TextStyle(fontSize: 13),
-                                        )),
-                                      DataCell(Icon(
-                                        isModel
-                                            ? Icons.star
-                                            : Icons.star_border,
-                                        color: isModel
-                                            ? Colors.amber
-                                            : Colors.grey.shade400,
-                                        size: 20,
-                                      )),
-                                      DataCell(Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          IconButton(
-                                            icon: const Icon(Icons.visibility,
-                                                color: Colors.blue),
-                                            onPressed: () =>
-                                                _showEnterpriseDetails(data),
-                                          ),
-                                          IconButton(
-                                            icon: const Icon(Icons.call,
-                                                color: Colors.green),
-                                            onPressed: phone.isEmpty
-                                                ? null
-                                                : () => _callContact(phone),
-                                          ),
-                                          IconButton(
-                                            icon: const Icon(Icons.mail_outline,
-                                                color: Colors.indigo),
-                                            onPressed: email.isEmpty
-                                                ? null
-                                                : () => _emailContact(email),
-                                          ),
-                                          IconButton(
-                                            icon: const Icon(
-                                                Icons.print_outlined,
-                                                color: Color(0xFF0D47A1)),
-                                            onPressed: () =>
-                                                printEnterpriseDetailsPdf(data),
-                                          ),
-                                        ],
-                                      )),
-                                    ]);
-                                  }).toList(),
-                                ),
-                              ),
-                            ),
+                          : _buildEnterpriseRecords(filteredDocs, deptDocs),
                     ),
 
                     // --- THE COUNTER FOOTER ---
                     const Divider(),
                     Padding(
                       padding: const EdgeInsets.only(top: 10),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Expanded(
-                            child: Text(
-                            _contactsQuery.isEmpty
-                                ? "Total Records: ${deptDocs.length}"
-                                : "Found ${filteredDocs.length} of ${deptDocs.length} enterprises",
-                            style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                color: Colors.blueGrey),
+                      child: narrow
+                          ? Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Text(
+                                  _contactsQuery.isEmpty
+                                      ? "Total Records: ${yearDocs.length}"
+                                      : "Found ${filteredDocs.length} of ${yearDocs.length} enterprises",
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.blueGrey),
+                                ),
+                                const SizedBox(height: 4),
+                                TextButton.icon(
+                                  onPressed: () => _openEnterpriseReports(deptDocs),
+                                  icon: const Icon(Icons.summarize_outlined),
+                                  label: const Text("Generate Report"),
+                                ),
+                                TextButton.icon(
+                                  onPressed: () => _exportDeptEnterprises(
+                                      supportYear: _selectedSupportYear),
+                                  icon: const Icon(Icons.file_download),
+                                  label: Text(
+                                      _selectedSupportYear == allSupportYears
+                                          ? "Export to Excel"
+                                          : "Export $_selectedSupportYear to Excel"),
+                                ),
+                              ],
+                            )
+                          : Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    _contactsQuery.isEmpty
+                                        ? "Total Records: ${yearDocs.length}"
+                                        : "Found ${filteredDocs.length} of ${yearDocs.length} enterprises",
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.blueGrey),
+                                  ),
+                                ),
+                                Wrap(
+                                  spacing: 4,
+                                  alignment: WrapAlignment.end,
+                                  children: [
+                                    TextButton.icon(
+                                      onPressed: () => _openEnterpriseReports(deptDocs),
+                                      icon: const Icon(Icons.summarize_outlined),
+                                      label: const Text("Generate Report"),
+                                    ),
+                                    TextButton.icon(
+                                      onPressed: () => _exportDeptEnterprises(
+                                          supportYear: _selectedSupportYear),
+                                      icon: const Icon(Icons.file_download),
+                                      label: Text(
+                                          _selectedSupportYear == allSupportYears
+                                              ? "Export to Excel"
+                                              : "Export $_selectedSupportYear to Excel"),
+                                    ),
+                                  ],
+                                ),
+                              ],
                             ),
-                          ),
-                          TextButton.icon(
-                            onPressed: _exportDeptEnterprises,
-                            icon: const Icon(Icons.file_download),
-                            label: const Text("Export to Excel"),
-                          ),
-                        ],
-                      ),
+                    ),
+
+                    // --- EXCEL-STYLE YEAR TABS (docked at the card bottom) ---
+                    SupportYearTabBar(
+                      years: years,
+                      selectedYear: _selectedSupportYear,
+                      onYearSelected: (year) =>
+                          setState(() => _selectedSupportYear = year),
+                      onAddYear: () => _addSupportYear(years),
+                      onYearEdit: (year) => _editSupportYear(year, years),
+                      onYearDelete: _deleteSupportYear,
                     ),
                   ],
                 );
@@ -3303,7 +3808,187 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
     );
   }
 
-  // Small pill badge (e.g., Model Enterprise)
+  // Compact icon action used in the registry's Actions column.
+  Widget _entAction(
+      IconData icon, String tooltip, Color color, VoidCallback? onTap) {
+    return Tooltip(
+      message: tooltip,
+      child: IconButton(
+        visualDensity: VisualDensity.compact,
+        icon: Icon(icon, color: onTap == null ? Colors.grey.shade300 : color, size: 19),
+        onPressed: onTap,
+      ),
+    );
+  }
+  // Registry records: a compact card list on phones, the full table on larger
+  // screens (the table itself scrolls horizontally when needed).
+  Widget _buildEnterpriseRecords(
+      List<DocumentSnapshot> filteredDocs, List<DocumentSnapshot> deptDocs) {
+    final bool narrow = MediaQuery.sizeOf(context).width < 700;
+    if (narrow) {
+      return ListView.builder(
+        padding: const EdgeInsets.only(bottom: 8),
+        itemCount: filteredDocs.length,
+        itemBuilder: (context, index) {
+          final doc = filteredDocs[index];
+          final data = doc.data() as Map<String, dynamic>;
+          final String phone = (data['phone'] ?? '').toString();
+          final String email = (data['email'] ?? '').toString();
+          return EnterpriseMobileCard(
+            index: index,
+            data: data,
+            onToggleModel: () => _toggleModel(doc, data),
+            actions: [
+              EnterpriseMobileAction(
+                  icon: Icons.visibility,
+                  tooltip: 'View Details',
+                  color: const Color(0xFF2563EB),
+                  onPressed: () => _showEnterpriseDetails(data)),
+              EnterpriseMobileAction(
+                  icon: Icons.call,
+                  tooltip: 'Call',
+                  color: Colors.green,
+                  onPressed: phone.isEmpty ? null : () => _callContact(phone)),
+              EnterpriseMobileAction(
+                  icon: Icons.mail_outline,
+                  tooltip: 'Email',
+                  color: Colors.indigo,
+                  onPressed: email.isEmpty ? null : () => _emailContact(email)),
+              EnterpriseMobileAction(
+                  icon: Icons.print_outlined,
+                  tooltip: 'Print',
+                  color: const Color(0xFF0D47A1),
+                  onPressed: () => printEnterpriseDetailsPdf(data)),
+              EnterpriseMobileAction(
+                  icon: Icons.trending_up_rounded,
+                  tooltip: 'Edit / Update Progress',
+                  color: const Color(0xFF0D9488),
+                  onPressed: () => _showUpdateProgressDialog(doc, data)),
+              EnterpriseMobileAction(
+                  icon: Icons.summarize_outlined,
+                  tooltip: 'Generate Report',
+                  color: const Color(0xFF7C3AED),
+                  onPressed: () => _openEnterpriseReports(deptDocs,
+                      initialData: data, initialId: doc.id)),
+              EnterpriseMobileAction(
+                  icon: Icons.delete_rounded,
+                  tooltip: 'Delete Enterprise',
+                  color: const Color(0xFFDC2626),
+                  onPressed: () => _confirmDeleteEnterprise(doc, data)),
+            ],
+          );
+        },
+      );
+    }
+    return SingleChildScrollView(
+      scrollDirection: Axis.vertical,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: DataTable(
+          headingRowColor: WidgetStateProperty.all(const Color(0xFFF1F5F9)),
+          columnSpacing: 22,
+          columns: const [
+            DataColumn(label: Text("#", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("LMIS #", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("የኢንተርፕራይዙ ስም / Enterprise Name", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("የሙያ ዘርፍ / Sector", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("Owning Department", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("ወ / Male", style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+            DataColumn(label: Text("ሴ / Female", style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+            DataColumn(label: Text("ድ / Total", style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+            DataColumn(label: Text("ቆይታ / Progression", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("Capital (Initial / Current)", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("የተወካይ ስም / Representative", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("ስልክ ቁጥር / Phone", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("ወረዳ / Woreda", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("ልዩ ቦታ / Location", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("Model?", style: TextStyle(fontWeight: FontWeight.bold))),
+            DataColumn(label: Text("Actions", style: TextStyle(fontWeight: FontWeight.bold))),
+          ],
+          rows: filteredDocs.asMap().entries.map((entry) {
+            final int index = entry.key;
+            final doc = entry.value;
+            final data = doc.data() as Map<String, dynamic>;
+            final bool isModel = data['isModel'] ?? false;
+            final String phone = (data['phone'] ?? '').toString();
+            final String email = (data['email'] ?? '').toString();
+            final int male = (data['maleCount'] as num?)?.toInt() ?? 0;
+            final int female = (data['femaleCount'] as num?)?.toInt() ?? 0;
+            final String lat = (data['lat'] ?? '').toString();
+            final String lng = (data['lng'] ?? '').toString();
+            return DataRow(cells: [
+              DataCell(Text("${index + 1}")),
+              DataCell(Text((data['lmis'] ?? "").toString())),
+              DataCell(Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                      child: Text((data['entName'] ?? "").toString(),
+                          style: const TextStyle(fontWeight: FontWeight.w600))),
+                  if (isModel) ...[
+                    const SizedBox(width: 8),
+                    _entBadge("Model Enterprise", Colors.amber),
+                  ],
+                ],
+              )),
+              DataCell(Text((data['sector'] ?? "").toString())),
+              DataCell(Text(
+                (data['department'] ?? _myDepartment).toString(),
+                style: const TextStyle(fontSize: 13),
+              )),
+              DataCell(Text("$male")),
+              DataCell(Text("$female")),
+              DataCell(Text("${male + female}",
+                  style: const TextStyle(fontWeight: FontWeight.bold))),
+              DataCell(gicProgressionCell(data)),
+              DataCell(gicCapitalCell(data)),
+              DataCell(Text((data['repName'] ?? "").toString())),
+              DataCell(Text(phone)),
+              DataCell(Text((data['woreda'] ?? "").toString())),
+              DataCell(Text(
+                lat.isEmpty && lng.isEmpty ? "—" : "$lat, $lng",
+                style: const TextStyle(fontSize: 12, color: Colors.blueGrey),
+              )),
+              DataCell(IconButton(
+                icon: Icon(
+                    isModel ? Icons.star : Icons.star_border,
+                    color: isModel ? Colors.amber : Colors.grey.shade400,
+                    size: 20),
+                onPressed: () => _toggleModel(doc, data),
+              )),
+              DataCell(Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _entAction(Icons.visibility, "View Details",
+                      const Color(0xFF2563EB), () => _showEnterpriseDetails(data)),
+                  _entAction(Icons.call, "Call", Colors.green,
+                      phone.isEmpty ? null : () => _callContact(phone)),
+                  _entAction(Icons.mail_outline, "Email", Colors.indigo,
+                      email.isEmpty ? null : () => _emailContact(email)),
+                  _entAction(Icons.print_outlined, "Print",
+                      const Color(0xFF0D47A1), () => printEnterpriseDetailsPdf(data)),
+                  _entAction(
+                      Icons.trending_up_rounded,
+                      "Edit / Update Progress",
+                      const Color(0xFF0D9488),
+                      () => _showUpdateProgressDialog(doc, data)),
+                  _entAction(
+                      Icons.summarize_outlined,
+                      "Generate Report",
+                      const Color(0xFF7C3AED),
+                      () => _openEnterpriseReports(deptDocs,
+                          initialData: data, initialId: doc.id)),
+                  _entAction(Icons.delete_rounded, "Delete Enterprise",
+                      const Color(0xFFDC2626), () => _confirmDeleteEnterprise(doc, data)),
+                ],
+              )),
+            ]);
+          }).toList(),
+        ),
+      ),
+    );
+  }
+
   Widget _entBadge(String label, Color color) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),

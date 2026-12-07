@@ -33,6 +33,20 @@ class AppPalette {
   /// hamburger drawer so content is never squished on phones/tablets.
   static const double desktopBreakpoint = 960;
 
+  /// Phone-sized viewport (matches the CSS 768px mobile breakpoint).
+  static const double mobileBreakpoint = 768;
+
+  static bool isMobile(BuildContext context) =>
+      MediaQuery.sizeOf(context).width < mobileBreakpoint;
+
+  /// Responsive outer gutter for dashboard pages/cards.
+  static double pageGutter(BuildContext context) =>
+      MediaQuery.sizeOf(context).width < mobileBreakpoint ? 12 : 30;
+
+  /// Dialog content width that always fits a phone screen.
+  static double dialogWidth(BuildContext context, {double max = 520}) =>
+      (MediaQuery.sizeOf(context).width * 0.92).clamp(260.0, max);
+
   // Common gradients
   static const List<Color> primaryGradient = [
     Color(0xFF6366F1),
@@ -327,6 +341,9 @@ class MetricCard extends StatelessWidget {
             const SizedBox(height: 7),
             Text(
               title,
+              maxLines: 2,
+              softWrap: true,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w700,

@@ -14,19 +14,61 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _isLoading = false;
 
   Future<void> _handleLogin() async {
+    if (_isLoading) return;
     setState(() => _isLoading = true);
     try {
       await FirebaseAuth.instance.signInWithEmailAndPassword(
         email: _emailController.text.trim(),
-        password: _passwordController.text.trim(),
+        password: _passwordController.text, // keep password exactly as typed
       );
       // Navigation is handled by the Auth State Listener in main.dart
+    } on FirebaseAuthException catch (e) {
+      if (mounted) _showLoginError(_describeAuthError(e));
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Login Failed: Please check your credentials")),
-      );
+      if (mounted) _showLoginError("Login failed: $e");
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
-    setState(() => _isLoading = false);
+  }
+
+  void _showLoginError(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: const Color(0xFFB3261E),
+        duration: const Duration(seconds: 8),
+      ),
+    );
+  }
+
+  /// Turns a Firebase error code into something actionable, instead of the
+  /// old catch-all "check your credentials" which hid every real cause
+  /// (disabled Email/Password provider, unauthorized web domain, offline, ...).
+  String _describeAuthError(FirebaseAuthException e) {
+    switch (e.code) {
+      case 'invalid-email':
+        return 'Login failed: "${_emailController.text.trim()}" is not a valid email address.';
+      case 'user-not-found':
+        return 'Login failed: no account exists for ${_emailController.text.trim()}.';
+      case 'wrong-password':
+      case 'invalid-credential':
+        return 'Login failed: wrong password for ${_emailController.text.trim()}.';
+      case 'user-disabled':
+        return 'Login failed: this account has been disabled.';
+      case 'too-many-requests':
+        return 'Login failed: too many attempts. Wait a few minutes and try again.';
+      case 'network-request-failed':
+        return 'Login failed: no internet connection. Check the network and retry.';
+      case 'operation-not-allowed':
+        return 'Login failed: Email/Password sign-in is disabled in the Firebase console (Authentication > Sign-in method).';
+      case 'unauthorized-domain':
+        return 'Login failed: this site (${Uri.base.host}) is not an authorized domain in Firebase Authentication > Settings > Authorized domains.';
+      case 'invalid-api-key':
+      case 'api-key-not-valid':
+        return 'Login failed: the Firebase API key is invalid for this project.';
+      default:
+        return 'Login failed (${e.code}): ${e.message ?? 'unknown error'}';
+    }
   }
 
   @override
@@ -63,14 +105,19 @@ class _LoginScreenState extends State<LoginScreen> {
           // Right Side: Login Form
           Expanded(
             child: Center(
-              child: Container(
+              child: SingleChildScrollView(
+                child: Container(
                 constraints: const BoxConstraints(maxWidth: 400),
-                padding: const EdgeInsets.all(40),
+                padding: EdgeInsets.all(
+                    MediaQuery.sizeOf(context).width < 768 ? 24 : 40),
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text("Welcome Back", style: TextStyle(fontSize: 32, fontWeight: FontWeight.bold)),
+                    Text("Welcome Back",
+                        style: TextStyle(
+                            fontSize: MediaQuery.sizeOf(context).width < 768 ? 26 : 32,
+                            fontWeight: FontWeight.bold)),
                     const Text("Login to your administrative account", style: TextStyle(color: Colors.grey)),
                     const SizedBox(height: 40),
                     
@@ -118,6 +165,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                   ],
                 ),
+              ),
               ),
             ),
           ),

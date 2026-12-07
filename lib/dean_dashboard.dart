@@ -8,6 +8,8 @@ import 'package:file_saver/file_saver.dart';
 import 'widgets/dean_sidebar.dart';
 import 'widgets/app_ui.dart';
 import 'widgets/notification_bell.dart';
+import 'widgets/support_year_registry.dart';
+import 'enterprise_reports.dart';
 import 'notification_service.dart';
 import 'validators.dart';
 import 'firestore_safe.dart';
@@ -24,6 +26,396 @@ const List<String> _collegeDepartments = [
   'Construction', 'ICT', 'Electrical', 'Mechanical',
   'Textile', 'Automotive', 'Manufacturing', 'Civil Engineering', 'Other',
 ];
+
+/// Dean review states for a submitted field support report.
+const List<String> _reportReviewStatuses = [
+  'Pending Review',
+  'Reviewed',
+  'Needs Follow-up',
+  'Completed',
+];
+
+/// Reports without a recorded review status are awaiting the Dean's review.
+String _reportReviewStatusOf(Map<String, dynamic> data) {
+  final raw = (data['reviewStatus'] ?? '').toString().trim();
+  return _reportReviewStatuses.contains(raw) ? raw : 'Pending Review';
+}
+
+Widget _reportStatusBadge(String status) {
+  final Color color = status == 'Reviewed'
+      ? const Color(0xFF2563EB)
+      : status == 'Needs Follow-up'
+          ? const Color(0xFFEA580C)
+          : status == 'Completed'
+              ? const Color(0xFF16A34A)
+              : const Color(0xFFD97706);
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+    decoration: BoxDecoration(
+      color: color.withValues(alpha: 0.10),
+      borderRadius: BorderRadius.circular(20),
+      border: Border.all(color: color.withValues(alpha: 0.45)),
+    ),
+    child: Text(
+      status,
+      style: TextStyle(
+          color: color, fontSize: 11.5, fontWeight: FontWeight.w700),
+    ),
+  );
+}
+
+DateTime? _reportDateValue(Map<String, dynamic> data) {
+  for (final key in const ['reportDate', 'completedAt', 'timestamp']) {
+    final raw = data[key];
+    if (raw is Timestamp) return raw.toDate();
+    if (raw is DateTime) return raw;
+    if (raw != null) {
+      final parsed = DateTime.tryParse(raw.toString());
+      if (parsed != null) return parsed;
+    }
+  }
+  return null;
+}
+
+String _reportDateLabel(Map<String, dynamic> data) {
+  final dt = _reportDateValue(data);
+  return dt == null ? 'No Date' : DateFormat('dd MMM yyyy').format(dt);
+}
+
+String _reportExpertLabel(Map<String, dynamic> data) {
+  for (final key in const [
+    'expertName',
+    'submittedBy',
+    'expertEmail',
+    'submittedByEmail',
+  ]) {
+    final value = (data[key] ?? '').toString().trim();
+    if (value.isNotEmpty) return value;
+  }
+  return 'Unknown expert';
+}
+
+String _reportLocation(Map<String, dynamic> data) {
+  final lat = (data['lat'] ?? data['latitude'] ?? '').toString().trim();
+  final lng = (data['lng'] ?? data['longitude'] ?? '').toString().trim();
+  if (lat.isNotEmpty && lng.isNotEmpty) return '$lat, $lng';
+  final location =
+      (data['location'] ?? data['visitLocation'] ?? '').toString().trim();
+  return location.isEmpty ? 'Not recorded' : location;
+}
+
+/// Visit window recorded on the plan (if any), formatted for display.
+String _reportVisitPeriod(Map<String, dynamic> data) {
+  final start = (data['startDate'] ?? '').toString().trim().isEmpty
+      ? null
+      : data['startDate'];
+  final end = (data['endDate'] ?? '').toString().trim().isEmpty
+      ? null
+      : data['endDate'];
+  if (start == null && end == null) return 'Not recorded';
+  return '${gicFormatDate(start)} → ${gicFormatDate(end)}';
+}
+
+/// One-line preview for the report card (first filled template section or the
+/// report summary).
+String _reportSummaryPreview(Map<String, dynamic> data) {
+  final sections = data['templateSections'];
+  if (sections is Map && sections.isNotEmpty) {
+    for (final entry in sections.entries) {
+      final text = (entry.value ?? '').toString().trim();
+      if (text.isNotEmpty) return text;
+    }
+  }
+  final finalReport = (data['finalReport'] ?? '').toString().trim();
+  if (finalReport.isNotEmpty) return finalReport;
+  return (data['tasksPerformed'] ?? '').toString().trim();
+}
+
+/// Full report notes: structured template sections when present, otherwise the
+/// legacy summary / tasks / challenges / solutions fields.
+String _reportNotesText(Map<String, dynamic> data) {
+  final sections = data['templateSections'];
+  if (sections is Map && sections.isNotEmpty) {
+    final lines = <String>[];
+    for (final entry in sections.entries) {
+      final text = (entry.value ?? '').toString().trim();
+      if (text.isNotEmpty) lines.add('${entry.key}: $text');
+    }
+    if (lines.isNotEmpty) return lines.join('\n');
+  }
+  final parts = <String>[];
+  void add(String label, String key) {
+    final value = (data[key] ?? '').toString().trim();
+    if (value.isNotEmpty) parts.add('$label: $value');
+  }
+
+  add('Summary', 'finalReport');
+  add('Tasks performed', 'tasksPerformed');
+  add('Challenges', 'challenges');
+  add('Solutions provided', 'solutionsProvided');
+  return parts.join('\n');
+}
+
+// ============================ STAFF HELPERS ============================
+// Directory records are legacy-friendly: names, departments, phone numbers
+// and activity timestamps may all be missing, so every reader has a fallback.
+
+String _staffEmailOf(Map<String, dynamic> data) =>
+    (data['email'] ?? '').toString().trim();
+
+/// True when the document carries a usable display name (not blank and not
+/// the legacy "Unknown Expert" placeholder).
+bool _staffHasRealName(Map<String, dynamic> data) {
+  final name = (data['name'] ?? '').toString().trim();
+  return name.isNotEmpty && name.toLowerCase() != 'unknown expert';
+}
+
+/// Display name with a clean fallback: prettified email username, then
+/// "Staff Member". Never shows "Unknown Expert".
+String _staffDisplayName(Map<String, dynamic> data) {
+  if (_staffHasRealName(data)) return (data['name'] ?? '').toString().trim();
+  final email = _staffEmailOf(data);
+  if (email.isNotEmpty) {
+    final prefix = email.split('@').first;
+    final words = prefix
+        .replaceAll(RegExp(r'[._\-]+'), ' ')
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty);
+    final pretty = words
+        .map((w) => w[0].toUpperCase() + w.substring(1).toLowerCase())
+        .join(' ');
+    if (pretty.isNotEmpty) return pretty;
+  }
+  return 'Staff Member';
+}
+
+String _staffRoleLabel(Map<String, dynamic> data) {
+  final role = (data['role'] ?? '').toString().trim();
+  if (role == 'dean' || role == 'Dean') return 'Dean';
+  if (role == 'deptHead' || role == 'Department Head') return 'Dept Head';
+  return 'Expert';
+}
+
+String _staffDepartmentOf(Map<String, dynamic> data) {
+  final dept = (data['department'] ?? '').toString().trim();
+  if (dept.isEmpty ||
+      dept.toLowerCase() == 'null' ||
+      dept.toLowerCase() == 'none') {
+    return 'General';
+  }
+  return dept;
+}
+
+String _staffPhoneOf(Map<String, dynamic> data) {
+  for (final key in const [
+    'phone',
+    'phoneNumber',
+    'mobile',
+    'telephone',
+  ]) {
+    final value = (data[key] ?? '').toString().trim();
+    if (value.isNotEmpty) return value;
+  }
+  return '';
+}
+
+String _staffStatusLabel(Map<String, dynamic> data) {
+  final raw = (data['status'] ?? data['accountStatus'] ?? '').toString().trim();
+  if (raw.isNotEmpty) return raw;
+  return data['isActive'] == true ? 'Active' : '';
+}
+
+DateTime? _staffTimeValue(dynamic raw) {
+  if (raw == null) return null;
+  if (raw is Timestamp) return raw.toDate();
+  if (raw is DateTime) return raw;
+  final text = raw.toString().trim();
+  return text.isEmpty ? null : DateTime.tryParse(text);
+}
+
+DateTime? _staffFirstTime(Map<String, dynamic> data, List<String> keys) {
+  for (final key in keys) {
+    final value = _staffTimeValue(data[key]);
+    if (value != null) return value;
+  }
+  return null;
+}
+
+String _staffLastActiveLabel(Map<String, dynamic> data) {
+  final dt = _staffFirstTime(
+      data, const ['lastActive', 'lastLogin', 'lastSeen', 'updatedAt']);
+  return dt == null ? '' : DateFormat('dd MMM yyyy · HH:mm').format(dt);
+}
+
+const List<String> _staffCheckInKeys = [
+  'checkInAt',
+  'checkedInAt',
+  'startedAt',
+  'checkInTime',
+  'visitStartedAt',
+];
+
+String _staffCheckInLabel(Map<String, dynamic> data) {
+  final dt = _staffFirstTime(data, _staffCheckInKeys);
+  return dt == null ? '' : DateFormat('dd MMM yyyy · HH:mm').format(dt);
+}
+
+String _staffDurationLabel(Map<String, dynamic> data) {
+  final dt = _staffFirstTime(data, _staffCheckInKeys);
+  if (dt == null) return '';
+  final diff = DateTime.now().difference(dt);
+  if (diff.isNegative) return '';
+  if (diff.inMinutes < 1) return 'just now';
+  if (diff.inMinutes < 60) return '${diff.inMinutes}m';
+  final hours = diff.inHours;
+  final minutes = diff.inMinutes.remainder(60);
+  return minutes == 0 ? '${hours}h' : '${hours}h ${minutes}m';
+}
+
+/// "alemi" / "gofa zuria" -> "Alemi" / "Gofa Zuria"; acronyms are preserved.
+String _staffTitleCase(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty) return '';
+  return text.split(RegExp(r'\s+')).map((word) {
+    if (word.isEmpty) return word;
+    if (word != word.toLowerCase()) return word;
+    return word[0].toUpperCase() + word.substring(1);
+  }).join(' ');
+}
+
+String _staffInitials(String name) {
+  final words = name
+      .trim()
+      .split(RegExp(r'\s+'))
+      .where((w) => w.isNotEmpty)
+      .toList();
+  if (words.isEmpty) return '?';
+  if (words.length == 1) return words.first[0].toUpperCase();
+  return (words[0][0] + words[1][0]).toUpperCase();
+}
+
+String _planEnterpriseName(Map<String, dynamic> data) {
+  final name =
+      (data['targetEnterprise'] ?? data['enterpriseName'] ?? '').toString().trim();
+  return name;
+}
+
+/// A plan belongs to a staff member when its recorded expert name/email (or
+/// expert id) matches the directory record.
+bool _planBelongsToStaff(
+    QueryDocumentSnapshot plan, QueryDocumentSnapshot user) {
+  final planData = plan.data() as Map<String, dynamic>? ?? const {};
+  final userData = user.data() as Map<String, dynamic>? ?? const {};
+  final planExpertId =
+      (planData['expertId'] ?? planData['userId'] ?? '').toString().trim();
+  if (planExpertId.isNotEmpty && planExpertId == user.id) return true;
+  final planKeys = <String>{
+    for (final key in const [
+      'expertName',
+      'submittedBy',
+      'expertEmail',
+      'submittedByEmail',
+    ])
+      (planData[key] ?? '').toString().trim().toLowerCase(),
+  }..remove('');
+  final userKeys = <String>{
+    (userData['name'] ?? '').toString().trim().toLowerCase(),
+    (userData['email'] ?? '').toString().trim().toLowerCase(),
+  }..remove('');
+  return planKeys.any(userKeys.contains);
+}
+
+List<QueryDocumentSnapshot> _staffAssignedPlans(
+    QueryDocumentSnapshot user, List<QueryDocumentSnapshot> plans) {
+  final assigned =
+      plans.where((plan) => _planBelongsToStaff(plan, user)).toList();
+  assigned.sort((a, b) {
+    final aDate = _reportDateValue(a.data() as Map<String, dynamic>? ?? const {}) ??
+        DateTime.fromMillisecondsSinceEpoch(0);
+    final bDate = _reportDateValue(b.data() as Map<String, dynamic>? ?? const {}) ??
+        DateTime.fromMillisecondsSinceEpoch(0);
+    return bDate.compareTo(aDate);
+  });
+  return assigned;
+}
+
+QueryDocumentSnapshot? _staffForPlan(
+    List<QueryDocumentSnapshot> users, QueryDocumentSnapshot plan) {
+  for (final user in users) {
+    if (_planBelongsToStaff(plan, user)) return user;
+  }
+  return null;
+}
+
+/// Clickable task counter on a staff card with an explicit hover state.
+class _StaffTasksButton extends StatefulWidget {
+  final int count;
+  final VoidCallback onTap;
+
+  const _StaffTasksButton({required this.count, required this.onTap});
+
+  @override
+  State<_StaffTasksButton> createState() => _StaffTasksButtonState();
+}
+
+class _StaffTasksButtonState extends State<_StaffTasksButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    const base = AppPalette.primary;
+    return Tooltip(
+      message: widget.count == 0
+          ? "No tasks assigned yet — click to assign"
+          : "View ${widget.count} assigned task${widget.count == 1 ? '' : 's'}",
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 150),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: base.withValues(alpha: _hovered ? 0.14 : 0.07),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: base.withValues(alpha: _hovered ? 0.45 : 0.18),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.assignment_outlined,
+                    size: 15, color: base),
+                const SizedBox(width: 5),
+                Text(
+                  "${widget.count}",
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: base,
+                  ),
+                ),
+                const SizedBox(width: 3),
+                const Text(
+                  "Tasks",
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: base,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 class DeanDashboard extends StatefulWidget {
   const DeanDashboard({super.key});
@@ -44,30 +436,112 @@ class _DeanDashboardState extends State<DeanDashboard> {
   String _planStatusFilter = 'Pending Dean Review'; // Filter for the Dean's Plan Review tab
   String _scheduleDeptFilter = 'All'; // Filters for the read-only Schedule Overview
   String _scheduleExpertFilter = 'All';
-@override
+
+  // --- Enterprise registry: support-year tracking (Dean Portal) ---
+  // The active bottom year tab. Enterprises are grouped by the Ethiopian
+  // (ዓ.ም) year they started receiving support.
+  String _selectedSupportYear = gicCurrentSupportYear().toString();
+  String _deptFilter = 'All';
+  final Set<String> _customSupportYears = <String>{};
+  final Set<String> _deletedSupportYears = <String>{};
+
+  // --- Year-scoped sector / category tabs (Enterprise Registry) ---
+  // Each specific support year is browsed one enterprise category at a time
+  // (Construction, Trade, plus any categories added on that year's tab bar).
+  static const List<String> _defaultSectorTabs = ['Construction', 'Trade'];
+  static const int _registryPageSize = 20;
+  String _sectorTab = _defaultSectorTabs.first;
+  int _registryPage = 0;
+  final Map<String, Set<String>> _customSectorTabs = <String, Set<String>>{};
+
+  // --- Field support reports (Dean review queue) ---
+  // A single stable stream so typing in the search box does not resubscribe.
+  late final Stream<QuerySnapshot> _supportReportsStream =
+      FirebaseFirestore.instance
+          .collection('expert_plans')
+          .where('status', isEqualTo: 'Completed')
+          .orderBy('reportDate', descending: true)
+          .snapshots();
+  final TextEditingController _reportSearchController =
+      TextEditingController();
+  String _reportSearch = '';
+  String _reportYear = allSupportYears;
+  String _reportFormat = 'All Formats';
+  String _reportStatus = 'All Statuses';
+  // Reports keep their own year tabs (add / rename / delete) because the tabs
+  // are derived from report dates rather than the enterprise registry.
+  final Set<String> _reportCustomYears = <String>{};
+  final Set<String> _reportDeletedYears = <String>{};
+
+  // --- Staff & Field Operations ---
+  // Stable streams: searching/filtering the directory must not resubscribe.
+  // Every registered account belongs in the staff directory. Filtering by a
+  // fixed list of role strings silently hid accounts whose role was stored
+  // differently (or not at all), so the directory reads the whole collection
+  // and normalises the role label for display instead.
+  late final Stream<QuerySnapshot> _staffUsersStream =
+      FirebaseFirestore.instance.collection('users').snapshots();
+  late final Stream<QuerySnapshot> _staffPlansStream =
+      FirebaseFirestore.instance.collection('expert_plans').snapshots();
+  final TextEditingController _staffSearchController =
+      TextEditingController();
+  String _staffSearch = '';
+  String _staffRoleFilter = 'All Roles';
+  String _staffDeptFilter = 'All Departments';
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedSupportYear = gicCurrentSupportYear().toString();
+    _loadSupportYearConfig();
+    _loadReportYearConfig();
+    _loadSectorTabConfig();
+  }
+
+  @override
   void dispose() {
     _searchController.dispose();
     _woredaController.dispose();
+    _reportSearchController.dispose();
+    _staffSearchController.dispose();
     super.dispose();
   }
   // --- 1. EXPORT TO EXCEL LOGIC ---
-  Future<void> _exportToExcel() async {
+  // Exports only the records of the active support-year tab (and the active
+  // department filter, when one is selected).
+  Future<void> _exportToExcel({String? supportYear}) async {
     var excel = ex.Excel.createExcel();
     ex.Sheet sheetObject = excel['Enterprise_Report'];
     excel.delete('Sheet1');
+
+    final String yearFilter = supportYear ?? _selectedSupportYear;
 
     List<ex.CellValue> headers = [
       ex.TextCellValue("LMIS #"), ex.TextCellValue("Enterprise Name"),
       ex.TextCellValue("Representative"), ex.TextCellValue("Phone"),
       ex.TextCellValue("Sector"), ex.TextCellValue("Sub-Sector"),
       ex.TextCellValue("Woreda"), ex.TextCellValue("Male"),
-      ex.TextCellValue("Female"), ex.TextCellValue("Total")
+      ex.TextCellValue("Female"), ex.TextCellValue("Total"),
+      ex.TextCellValue("Owning Department"), ex.TextCellValue("Support Year"),
+      ex.TextCellValue("Progression Status"), ex.TextCellValue("Location"),
+      ex.TextCellValue("Support Provided"), ex.TextCellValue("Current Capital"),
+      ex.TextCellValue("Last Follow-Up"), ex.TextCellValue("Follow-Up Remarks"),
     ];
     sheetObject.appendRow(headers);
 
     QuerySnapshot snapshot = await FirebaseFirestore.instance.collection('enterprises').get();
 
-    for (var doc in snapshot.docs) {
+    final docs = snapshot.docs.where((doc) {
+      final data = doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+      if (yearFilter != allSupportYears &&
+          gicNormalizeYear(data['supportYear']) != yearFilter) {
+        return false;
+      }
+      return _deptFilter == 'All' ||
+          (data['department'] ?? '').toString() == _deptFilter;
+    });
+
+    for (var doc in docs) {
       final data = doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
       sheetObject.appendRow([
         ex.TextCellValue(data['lmis'] ?? ""),
@@ -80,13 +554,24 @@ class _DeanDashboardState extends State<DeanDashboard> {
         ex.IntCellValue(data['maleCount'] ?? 0),
         ex.IntCellValue(data['femaleCount'] ?? 0),
         ex.IntCellValue(data['totalCount'] ?? 0),
+        ex.TextCellValue(data['department'] ?? ""),
+        ex.TextCellValue(gicNormalizeYear(data['supportYear'])),
+        ex.TextCellValue(gicProgressionOf(data)),
+        ex.TextCellValue(
+            "${data['lat'] ?? ''}, ${data['lng'] ?? ''}"),
+        ex.TextCellValue(gicSupportTags(data).join(', ')),
+        ex.TextCellValue(formatInitialCapital(data['currentCapital'])),
+        ex.TextCellValue(gicFormatDate(data['lastFollowUp'])),
+        ex.TextCellValue((data['followUpRemarks'] ?? '').toString()),
       ]);
     }
 
     var fileBytes = excel.save();
     if (fileBytes != null) {
       await FileSaver.instance.saveFile(
-        name: "GIC_Enterprise_Registry",
+        name: yearFilter == allSupportYears
+            ? "GIC_Enterprise_Registry"
+            : "GIC_Enterprise_Registry_$yearFilter",
         bytes: Uint8List.fromList(fileBytes),
         ext: "xlsx",
         mimeType: MimeType.microsoftExcel,
@@ -102,7 +587,7 @@ class _DeanDashboardState extends State<DeanDashboard> {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: Text(data['entName'] ?? "Enterprise Details"),
         content: SizedBox(
-          width: 400,
+          width: AppPalette.dialogWidth(context, max: 400),
           child: SingleChildScrollView(
             child: Column(
               children: [
@@ -119,6 +604,27 @@ class _DeanDashboardState extends State<DeanDashboard> {
                 _detailRow("Total Operators", data['totalCount']?.toString(), isBold: true),
                 const Divider(),
                 _detailRow("Initial Capital", formatInitialCapital(data['initialCapital']), isBold: true),
+                const Divider(),
+                _detailRow("Owning Department", (data['department'] ?? 'N/A').toString()),
+                _detailRow("Support Year", gicNormalizeYear(data['supportYear']).isEmpty ? 'N/A' : '${gicNormalizeYear(data['supportYear'])} ዓ.ም'),
+                _detailRow("Progression Status", gicProgressionOf(data), isBold: true),
+                _detailRow("Model Enterprise", (data['isModel'] == true) ? 'Yes' : 'No'),
+                if (gicSupportTags(data).isNotEmpty)
+                  _detailRow("Support Provided", gicSupportTags(data).join(', ')),
+                _detailRow("Current Capital", formatInitialCapital(data['currentCapital'])),
+                _detailRow("Last Follow-Up", gicFormatDate(data['lastFollowUp'])),
+                if ((data['followUpRemarks'] ?? '').toString().isNotEmpty)
+                  _detailRow("Follow-Up Remarks", data['followUpRemarks'].toString()),
+                if (gicAuditHistory(data).isNotEmpty) ...[
+                  const Divider(),
+                  _detailRow("Audit Trail", '${gicAuditHistory(data).length} change(s)', isBold: true),
+                  for (final entry in gicAuditHistory(data).reversed.take(3))
+                    _detailRow(
+                      (entry['field'] ?? 'update').toString(),
+                      '${entry['from'] ?? '—'} → ${entry['to'] ?? '—'} · '
+                      '${entry['by'] ?? 'unknown'} · ${gicFormatDate(entry['at'])}',
+                    ),
+                ],
               ],
             ),
           ),
@@ -175,6 +681,17 @@ class _DeanDashboardState extends State<DeanDashboard> {
   final woredaController = TextEditingController();
   final TextEditingController woredaController0 = TextEditingController();
   String entDepartment = 'ICT';
+  // Support-year tracking fields default to the active bottom year tab.
+  final supportYearController = TextEditingController(
+    text: _selectedSupportYear == allSupportYears
+        ? gicCurrentSupportYear().toString()
+        : _selectedSupportYear,
+  );
+  String progressionStatus = gicActiveProgression;
+  final currentCapitalController = TextEditingController();
+  final remarksController = TextEditingController();
+  final Set<String> supportProvided = <String>{};
+  DateTime? lastFollowUp;
 
   showModalBottomSheet(
     context: context,
@@ -182,7 +699,12 @@ class _DeanDashboardState extends State<DeanDashboard> {
     shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(25))),
     builder: (context) => StatefulBuilder( // Added to update the "Location Set" text
       builder: (context, setSheetState) => Padding(
-        padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom, left: 30, right: 30, top: 30),
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.of(context).viewInsets.bottom,
+          left: AppPalette.isMobile(context) ? 14 : 30,
+          right: AppPalette.isMobile(context) ? 14 : 30,
+          top: AppPalette.isMobile(context) ? 18 : 30,
+        ),
         child: Form(
           key: _formKey,
           child: SingleChildScrollView(
@@ -191,28 +713,25 @@ class _DeanDashboardState extends State<DeanDashboard> {
               children: [
                 const Text("Official Registration", style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
                 const SizedBox(height: 20),
-                Row(children: [
-                  Expanded(child: _buildField(lmisController, "LMIS #", Icons.tag)),
-                  const SizedBox(width: 10),
-                  Expanded(child: _buildField(nameController, "Enterprise Name", Icons.business)),
-                ]),
+                _pairFields(
+                  _buildField(lmisController, "LMIS #", Icons.tag),
+                  _buildField(nameController, "Enterprise Name", Icons.business),
+                ),
+                const SizedBox(height: 10),
                 _buildField(repNameController, "Representative", Icons.person),
                 _buildField(phoneController, "Phone", Icons.phone, isPhone: true),
-                Row(children: [
-                  Expanded(child: _buildField(sectorController, "Sector", Icons.category)),
-                  const SizedBox(width: 10),
-                  Expanded(child: _buildField(subSectorController, "Sub Sector", Icons.account_tree)),
-                ]),
-                Row(children: [
-                  Expanded(child: _buildField(initialCapitalController, "Initial Capital (ETB)", Icons.payments_outlined, isNumber: true)),
-                  const SizedBox(width: 10),
-                  Expanded(child: _buildField(woredaController, "Woreda", Icons.map)),
-                ]),
-                Row(children: [
-                  Expanded(child: _buildField(maleCountController, "Male", Icons.male, isNumber: true)),
-                  const SizedBox(width: 10),
-                  Expanded(child: _buildField(femaleCountController, "Female", Icons.female, isNumber: true)),
-                ]),
+                _pairFields(
+                  _buildField(sectorController, "Sector", Icons.category),
+                  _buildField(subSectorController, "Sub Sector", Icons.account_tree),
+                ),
+                _pairFields(
+                  _buildField(initialCapitalController, "Initial Capital (ETB)", Icons.payments_outlined, isNumber: true),
+                  _buildField(woredaController, "Woreda", Icons.map),
+                ),
+                _pairFields(
+                  _buildField(maleCountController, "Male", Icons.male, isNumber: true),
+                  _buildField(femaleCountController, "Female", Icons.female, isNumber: true),
+                ),
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
                   initialValue: entDepartment,
@@ -229,7 +748,86 @@ class _DeanDashboardState extends State<DeanDashboard> {
                   ],
                   onChanged: (v) => setSheetState(() => entDepartment = v ?? 'ICT'),
                 ),
-                
+                const SizedBox(height: 10),
+                _pairFields(
+                  _buildField(supportYearController, "Support Year (ዓ.ም)", Icons.calendar_month_rounded, isNumber: true),
+                  DropdownButtonFormField<String>(
+                    initialValue: progressionStatus,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: "Progression Status (ቆይታ)",
+                      prefixIcon: Icon(Icons.trending_up_rounded, size: 20),
+                    ),
+                    items: [
+                      for (final s in gicProgressionStatuses)
+                        DropdownMenuItem(
+                          value: s,
+                          child: Text(s, overflow: TextOverflow.ellipsis, style: gicAmharicStyle.copyWith(fontSize: 13)),
+                        ),
+                    ],
+                    onChanged: (v) => setSheetState(
+                        () => progressionStatus = v ?? gicActiveProgression),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text("Support Provided",
+                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.blueGrey.shade700)),
+                ),
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      for (final option in gicSupportProvidedOptions)
+                        FilterChip(
+                          label: Text(option, style: const TextStyle(fontSize: 12)),
+                          selected: supportProvided.contains(option),
+                          onSelected: (sel) => setSheetState(() {
+                            if (sel) {
+                              supportProvided.add(option);
+                            } else {
+                              supportProvided.remove(option);
+                            }
+                          }),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _buildField(currentCapitalController, "Current Capital / Avg. Monthly Income (ETB) — optional", Icons.trending_up, isNumber: true, isOptional: true),
+                const SizedBox(height: 10),
+                InkWell(
+                  onTap: () async {
+                    final picked = await showDatePicker(
+                      context: context,
+                      initialDate: lastFollowUp ?? DateTime.now(),
+                      firstDate: DateTime(2015),
+                      lastDate: DateTime(DateTime.now().year + 2),
+                    );
+                    if (picked != null) setSheetState(() => lastFollowUp = picked);
+                  },
+                  child: InputDecorator(
+                    decoration: const InputDecoration(
+                      labelText: "Last Follow-Up Date",
+                      prefixIcon: Icon(Icons.event_available_outlined, size: 20),
+                    ),
+                    child: Text(
+                      lastFollowUp == null ? 'Select date (optional)' : gicFormatDate(lastFollowUp),
+                      style: TextStyle(fontSize: 14, color: lastFollowUp == null ? Colors.blueGrey : Colors.black87),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextFormField(
+                  controller: remarksController,
+                  maxLines: 2,
+                  decoration: appInputDecoration(label: "Follow-Up Remarks", icon: Icons.notes_rounded),
+                ),
+
                 // --- LOCATION PICKER UI ---
                 const SizedBox(height: 10),
                 Container(
@@ -270,10 +868,22 @@ class _DeanDashboardState extends State<DeanDashboard> {
                     icon: Icons.save_rounded,
                     height: 50,
                     onPressed: () async {
-                      if (_formKey.currentState!.validate() && selectedLat != null) {
+                      if (!_formKey.currentState!.validate()) return;
+                      if (selectedLat == null) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text("Please select a location on the map first!")),
+                        );
+                        return;
+                      }
+                      final bool unique = await _confirmEnterpriseUniqueness(
+                          lmis: lmisController.text, phone: phoneController.text);
+                      if (!unique || !mounted) return;
+                      {
                         int m = int.tryParse(maleCountController.text) ?? 0;
                         int f = int.tryParse(femaleCountController.text) ?? 0;
-                        
+                        final String actor =
+                            FirebaseAuth.instance.currentUser?.email ?? 'Unknown user';
+
                         await FirebaseFirestore.instance.collection('enterprises').add({
                           'lmis': lmisController.text,
                           'entName': nameController.text,
@@ -288,8 +898,28 @@ class _DeanDashboardState extends State<DeanDashboard> {
                           'totalCount': m + f,
                           'lat': selectedLat, // Saving the picked Latitude
                           'lng': selectedLng, // Saving the picked Longitude
-                          'isModel': false,
+                          'isModel': progressionStatus == gicModelProgression,
                           'department': entDepartment, // For department-scoped visibility
+                          'supportYear': supportYearController.text.trim(),
+                          'progressionStatus': progressionStatus,
+                          'supportProvided': supportProvided.toList(),
+                          'currentCapital': currentCapitalController.text.trim().isEmpty
+                              ? null
+                              : double.tryParse(currentCapitalController.text.trim()),
+                          'lastFollowUp':
+                              lastFollowUp == null ? null : Timestamp.fromDate(lastFollowUp!),
+                          'followUpRemarks': remarksController.text.trim(),
+                          'createdBy': actor,
+                          'updatedBy': actor,
+                          'auditHistory': [
+                            {
+                              'field': 'created',
+                              'from': '',
+                              'to': progressionStatus,
+                              'by': actor,
+                              'at': Timestamp.now(),
+                            }
+                          ],
                           'timestamp': FieldValue.serverTimestamp(),
                         });
 
@@ -300,10 +930,6 @@ class _DeanDashboardState extends State<DeanDashboard> {
                         });
                         
                         Navigator.pop(context);
-                      } else if (selectedLat == null) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text("Please select a location on the map first!")),
-                        );
                       }
                     },
                   ),
@@ -323,11 +949,10 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, setDialogState) => AlertDialog(
-        title: const Text("Select Enterprise Location"),
-        content: SizedBox(
-          width: 500,
-          height: 400,
-          child: GoogleMap(
+        title: const Text("Select Enterprise Location"),          content: SizedBox(
+            width: AppPalette.dialogWidth(context, max: 520),
+            height: (MediaQuery.sizeOf(context).height * 0.5).clamp(280.0, 420.0),
+            child: GoogleMap(
             initialCameraPosition: const CameraPosition(
               target: LatLng(8.9599, 38.7115), // Center on Jemo, Addis Ababa
               zoom: 14.5,
@@ -351,16 +976,117 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
     ),
   );
 }
+  // Side-by-side fields on desktop, stacked single-column on phones.
+  Widget _pairFields(Widget first, Widget second, {double gap = 10}) {
+    if (MediaQuery.sizeOf(context).width < 600) {
+      return Column(
+          children: [first, SizedBox(height: gap), second, SizedBox(height: gap)]);
+    }
+    return Row(children: [
+      Expanded(child: first),
+      SizedBox(width: gap),
+      Expanded(child: second),
+    ]);
+  }
+
   Widget _buildField(TextEditingController controller, String label, IconData icon,
-      {bool isNumber = false, bool isPhone = false}) {
+      {bool isNumber = false, bool isPhone = false, bool isOptional = false}) {
     return TextFormField(
       controller: controller,
       keyboardType: isNumber
           ? TextInputType.number
           : (isPhone ? TextInputType.phone : TextInputType.text),
       decoration: appInputDecoration(label: label, icon: icon),
-      validator: isPhone ? phoneField : (value) => requiredField(value),
+      validator: isPhone
+          ? phoneField
+          : (value) => isOptional ? null : requiredField(value),
     );
+  }
+
+  // --- DUPLICATE SAFEGUARDS ---
+  // Blocks a reused LMIS # and warns (with an explicit override) when the
+  // phone number already belongs to another enterprise.
+  Future<bool> _confirmEnterpriseUniqueness({
+    required String lmis,
+    required String phone,
+    String? excludeId,
+  }) async {
+    final String lmisKey = lmis.trim().toLowerCase();
+    final String phoneKey = phone.replaceAll(RegExp(r'[^0-9]'), '');
+    String? lmisOwner;
+    final List<String> phoneOwners = <String>[];
+
+    try {
+      final snapshot =
+          await FirebaseFirestore.instance.collection('enterprises').get();
+      for (final doc in snapshot.docs) {
+        if (excludeId != null && doc.id == excludeId) continue;
+        final data = doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+        final name = (data['entName'] ?? 'another enterprise').toString();
+        final otherLmis = (data['lmis'] ?? '').toString().trim().toLowerCase();
+        final otherPhone = (data['phone'] ?? '')
+            .toString()
+            .replaceAll(RegExp(r'[^0-9]'), '');
+        if (lmisKey.isNotEmpty && otherLmis == lmisKey) lmisOwner ??= name;
+        if (phoneKey.isNotEmpty && otherPhone == phoneKey) {
+          phoneOwners.add(name);
+        }
+      }
+    } catch (_) {
+      // Never block registration because the duplicate check itself failed.
+      return true;
+    }
+
+    if (lmisOwner != null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('LMIS # ${lmis.trim()} is already registered to "$lmisOwner".'),
+            behavior: SnackBarBehavior.floating,
+            backgroundColor: const Color(0xFFDC2626),
+          ),
+        );
+      }
+      return false;
+    }
+
+    if (phoneOwners.isNotEmpty && mounted) {
+      final proceed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          title: const Text('Duplicate phone number'),
+          content: Text(
+            'The phone number ${phone.trim()} is already used by:\n\n'
+            '${phoneOwners.map((e) => '• $e').join('\n')}\n\n'
+            'Continue registering this enterprise anyway?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancel', style: TextStyle(color: Colors.blueGrey)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFD97706)),
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Save Anyway', style: TextStyle(color: Colors.white)),
+            ),
+          ],
+        ),
+      );
+      return proceed == true;
+    }
+    return true;
+  }
+
+  Map<String, dynamic> _auditEntry(String field, String from, String to) {
+    return {
+      'field': field,
+      'from': from,
+      'to': to,
+      'by': FirebaseAuth.instance.currentUser?.email ?? 'Unknown user',
+      'at': Timestamp.now(),
+    };
   }
 
   // --- 3b. EDIT ENTERPRISE (PRE-FILLED MODAL) ---
@@ -376,7 +1102,22 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
     final femaleCountController = TextEditingController(text: (data['femaleCount'] ?? 0).toString());
     final initialCapitalController = TextEditingController(text: (data['initialCapital'] ?? '').toString());
     final woredaController = TextEditingController(text: (data['woreda'] ?? '').toString());
+    final supportYearController = TextEditingController(
+      text: gicNormalizeYear(data['supportYear']).isEmpty
+          ? (_selectedSupportYear == allSupportYears
+              ? gicCurrentSupportYear().toString()
+              : _selectedSupportYear)
+          : gicNormalizeYear(data['supportYear']),
+    );
+    final currentCapitalController =
+        TextEditingController(text: (data['currentCapital'] ?? '').toString());
+    final remarksController =
+        TextEditingController(text: (data['followUpRemarks'] ?? '').toString());
+    final Set<String> supportProvided = gicSupportTags(data).toSet();
+    DateTime? lastFollowUp = gicFollowUpDate(data);
     bool isModel = (data['isModel'] ?? false) == true;
+    String progressionStatus =
+        isModel ? gicModelProgression : gicProgressionOf(data);
     bool isSaving = false;
 
     showDialog(
@@ -395,42 +1136,126 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
             ],
           ),
           content: SizedBox(
-            width: 520,
+            width: AppPalette.dialogWidth(context, max: 520),
             child: SingleChildScrollView(
               child: Form(
                 key: editFormKey,
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Row(children: [
-                      Expanded(child: _buildField(lmisController, "LMIS #", Icons.tag)),
-                      const SizedBox(width: 12),
-                      Expanded(child: _buildField(nameController, "Enterprise Name", Icons.business)),
-                    ]),
+                    _pairFields(
+                      _buildField(lmisController, "LMIS #", Icons.tag),
+                      _buildField(nameController, "Enterprise Name", Icons.business),
+                      gap: 12,
+                    ),
                     const SizedBox(height: 14),
-                    Row(children: [
-                      Expanded(child: _buildField(repNameController, "Representative", Icons.person)),
-                      const SizedBox(width: 12),
-                      Expanded(child: _buildField(phoneController, "Phone", Icons.phone, isPhone: true)),
-                    ]),
+                    _pairFields(
+                      _buildField(repNameController, "Representative", Icons.person),
+                      _buildField(phoneController, "Phone", Icons.phone, isPhone: true),
+                      gap: 12,
+                    ),
                     const SizedBox(height: 14),
-                    Row(children: [
-                      Expanded(child: _buildField(sectorController, "Sector", Icons.category)),
-                      const SizedBox(width: 12),
-                      Expanded(child: _buildField(subSectorController, "Sub Sector", Icons.account_tree)),
-                    ]),
+                    _pairFields(
+                      _buildField(sectorController, "Sector", Icons.category),
+                      _buildField(subSectorController, "Sub Sector", Icons.account_tree),
+                      gap: 12,
+                    ),
                     const SizedBox(height: 14),
-                    Row(children: [
-                      Expanded(child: _buildField(woredaController, "Woreda", Icons.map)),
-                      const SizedBox(width: 12),
-                      Expanded(child: _buildField(initialCapitalController, "Initial Capital (ETB)", Icons.payments_outlined, isNumber: true)),
-                    ]),
+                    _pairFields(
+                      _buildField(woredaController, "Woreda", Icons.map),
+                      _buildField(initialCapitalController, "Initial Capital (ETB)", Icons.payments_outlined, isNumber: true),
+                      gap: 12,
+                    ),
                     const SizedBox(height: 14),
-                    Row(children: [
-                      Expanded(child: _buildField(maleCountController, "Male Operators", Icons.male, isNumber: true)),
-                      const SizedBox(width: 12),
-                      Expanded(child: _buildField(femaleCountController, "Female Operators", Icons.female, isNumber: true)),
-                    ]),
+                    _pairFields(
+                      _buildField(maleCountController, "Male Operators", Icons.male, isNumber: true),
+                      _buildField(femaleCountController, "Female Operators", Icons.female, isNumber: true),
+                      gap: 12,
+                    ),
+                    const SizedBox(height: 14),
+                    _pairFields(
+                      _buildField(supportYearController, "Support Year (ዓ.ም)", Icons.calendar_month_rounded, isNumber: true),
+                      DropdownButtonFormField<String>(
+                        initialValue: gicProgressionStatuses.contains(progressionStatus)
+                            ? progressionStatus
+                            : gicActiveProgression,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: "Progression Status (ቆይታ)",
+                          prefixIcon: Icon(Icons.trending_up_rounded, size: 20),
+                        ),
+                        items: [
+                          for (final s in gicProgressionStatuses)
+                            DropdownMenuItem(
+                              value: s,
+                              child: Text(s, overflow: TextOverflow.ellipsis, style: gicAmharicStyle.copyWith(fontSize: 13)),
+                            ),
+                        ],
+                        onChanged: (v) => setDialogState(() {
+                          progressionStatus = v ?? gicActiveProgression;
+                          if (progressionStatus == gicModelProgression) isModel = true;
+                        }),
+                      ),
+                      gap: 12,
+                    ),
+                    const SizedBox(height: 14),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text("Support Provided",
+                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.blueGrey.shade700)),
+                    ),
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: [
+                          for (final option in gicSupportProvidedOptions)
+                            FilterChip(
+                              label: Text(option, style: const TextStyle(fontSize: 12)),
+                              selected: supportProvided.contains(option),
+                              onSelected: (sel) => setDialogState(() {
+                                if (sel) {
+                                  supportProvided.add(option);
+                                } else {
+                                  supportProvided.remove(option);
+                                }
+                              }),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    _buildField(currentCapitalController, "Current Capital / Avg. Monthly Income (ETB) — optional", Icons.trending_up, isNumber: true, isOptional: true),
+                    const SizedBox(height: 10),
+                    InkWell(
+                      onTap: () async {
+                        final picked = await showDatePicker(
+                          context: dialogContext,
+                          initialDate: lastFollowUp ?? DateTime.now(),
+                          firstDate: DateTime(2015),
+                          lastDate: DateTime(DateTime.now().year + 2),
+                        );
+                        if (picked != null) setDialogState(() => lastFollowUp = picked);
+                      },
+                      child: InputDecorator(
+                        decoration: const InputDecoration(
+                          labelText: "Last Follow-Up Date",
+                          prefixIcon: Icon(Icons.event_available_outlined, size: 20),
+                        ),
+                        child: Text(
+                          lastFollowUp == null ? 'Select date (optional)' : gicFormatDate(lastFollowUp),
+                          style: TextStyle(fontSize: 14, color: lastFollowUp == null ? Colors.blueGrey : Colors.black87),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextFormField(
+                      controller: remarksController,
+                      maxLines: 2,
+                      decoration: appInputDecoration(label: "Follow-Up Remarks", icon: Icons.notes_rounded),
+                    ),
                     const SizedBox(height: 10),
                     Container(
                       decoration: BoxDecoration(
@@ -448,7 +1273,14 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
                             "Showcases this enterprise as a model partner for students.",
                             style: TextStyle(fontSize: 11.5)),
                         value: isModel,
-                        onChanged: (v) => setDialogState(() => isModel = v),
+                        onChanged: (v) => setDialogState(() {
+                          isModel = v;
+                          if (v) {
+                            progressionStatus = gicModelProgression;
+                          } else if (progressionStatus == gicModelProgression) {
+                            progressionStatus = gicActiveProgression;
+                          }
+                        }),
                       ),
                     ),
                   ],
@@ -475,6 +1307,28 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
                       try {
                         final int m = int.tryParse(maleCountController.text.trim()) ?? 0;
                         final int f = int.tryParse(femaleCountController.text.trim()) ?? 0;
+                        final String newProgression =
+                            isModel ? gicModelProgression : progressionStatus;
+                        final bool oldModel = (data['isModel'] ?? false) == true;
+                        final List<Map<String, dynamic>> audit = [];
+                        if (newProgression != gicProgressionOf(data)) {
+                          audit.add(_auditEntry('progressionStatus',
+                              gicProgressionOf(data), newProgression));
+                        }
+                        if (isModel != oldModel) {
+                          audit.add(_auditEntry('modelStatus',
+                              oldModel ? 'Model' : 'Standard',
+                              isModel ? 'Model' : 'Standard'));
+                        }
+                        final bool unique = await _confirmEnterpriseUniqueness(
+                          lmis: lmisController.text,
+                          phone: phoneController.text,
+                          excludeId: doc.id,
+                        );
+                        if (!unique) {
+                          if (mounted) setDialogState(() => isSaving = false);
+                          return;
+                        }
                         await doc.reference.update({
                           'lmis': lmisController.text.trim(),
                           'entName': nameController.text.trim(),
@@ -488,6 +1342,19 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
                           'femaleCount': f,
                           'totalCount': m + f,
                           'isModel': isModel,
+                          'supportYear': supportYearController.text.trim(),
+                          'progressionStatus': newProgression,
+                          'supportProvided': supportProvided.toList(),
+                          'currentCapital': currentCapitalController.text.trim().isEmpty
+                              ? null
+                              : double.tryParse(currentCapitalController.text.trim()),
+                          'lastFollowUp': lastFollowUp == null
+                              ? null
+                              : Timestamp.fromDate(lastFollowUp!),
+                          'followUpRemarks': remarksController.text.trim(),
+                          'updatedBy':
+                              FirebaseAuth.instance.currentUser?.email ?? 'Unknown user',
+                          if (audit.isNotEmpty) 'auditHistory': FieldValue.arrayUnion(audit),
                           'updatedAt': FieldValue.serverTimestamp(),
                         });
                         if (!mounted) return;
@@ -528,6 +1395,9 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
       femaleCountController.dispose();
       initialCapitalController.dispose();
       woredaController.dispose();
+      supportYearController.dispose();
+      currentCapitalController.dispose();
+      remarksController.dispose();
     });
   }
 
@@ -606,6 +1476,7 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
   Widget build(BuildContext context) {
     final bool isWide =
         MediaQuery.of(context).size.width >= AppPalette.desktopBreakpoint;
+    final bool isMobile = MediaQuery.of(context).size.width < 700;
     return Scaffold(
       backgroundColor: const Color(0xFFF1F5F9),
       // On narrow screens the fixed 280px sidebar would crush the content, so
@@ -644,7 +1515,7 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
           Expanded(
             child: Column(
               children: [
-                _buildHeader(isWide: isWide),
+                _buildHeader(isWide: isWide, isMobile: isMobile),
                 Expanded(
                   child: IndexedStack(
                     index: _currentIndex,
@@ -669,10 +1540,10 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
     );
   }
 
-  Widget _buildHeader({required bool isWide}) {
+  Widget _buildHeader({required bool isWide, bool isMobile = false}) {
     return Container(
       height: 74,
-      padding: EdgeInsets.symmetric(horizontal: isWide ? 30 : 12),
+      padding: EdgeInsets.symmetric(horizontal: isMobile ? 8 : (isWide ? 30 : 12)),
       decoration: const BoxDecoration(
         color: Colors.white,
         border: Border(bottom: BorderSide(color: AppPalette.border)),
@@ -685,17 +1556,21 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
                 icon: const Icon(Icons.menu_rounded, color: AppPalette.primary),
                 tooltip: "Menu",
                 onPressed: () => Scaffold.of(ctx).openDrawer(),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
               ),
             ),
           if (isWide) ...[
             const Icon(Icons.account_balance_rounded, color: AppPalette.primary, size: 26),
             const SizedBox(width: 12),
           ],
-          const Expanded(
+          Expanded(
             child: Text(
-              "Dean Portal · GIC",
+              isMobile ? "Dean Portal" : "Dean Portal · GIC",
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: AppPalette.textPrimary),
+              maxLines: 1,
+              softWrap: false,
+              style: TextStyle(fontSize: isMobile ? 16 : 18, fontWeight: FontWeight.w800, color: AppPalette.textPrimary),
             ),
           ),
           if (isWide)
@@ -712,34 +1587,378 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
               icon: const Icon(Icons.campaign_rounded, color: AppPalette.primary),
               tooltip: "Broadcast",
               onPressed: _showBroadcastDialog,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
             ),
-          const SizedBox(width: 14),
+          SizedBox(width: isMobile ? 2 : (isWide ? 14 : 4)),
           const NotificationBell(scope: NotificationScope(role: 'dean')),
-          const SizedBox(width: 10),
+          SizedBox(width: isMobile ? 2 : (isWide ? 10 : 2)),
           IconButton(
             icon: const Icon(Icons.file_download, color: AppPalette.primary),
             onPressed: _exportToExcel,
             tooltip: "Export to Excel",
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
           ),
           if (isWide) ...[
             const SizedBox(width: 10),
             Container(width: 1, height: 30, color: AppPalette.border),
           ],
-          const SizedBox(width: 14),
-          const CircleAvatar(
-            radius: 18,
-            backgroundColor: AppPalette.primary,
-            child: Icon(Icons.person, color: Colors.white, size: 20),
-          ),
+          if (!isMobile) ...[
+            SizedBox(width: isWide ? 14 : 4),
+            const CircleAvatar(
+              radius: 18,
+              backgroundColor: AppPalette.primary,
+              child: Icon(Icons.person, color: Colors.white, size: 20),
+            ),
+          ],
         ],
       ),
     );
   }
 
+ // --- Enterprise registry: support-year helpers ---
+  // All year tabs available: every year found on a record, the years added via
+  // the "+" tab, and the current Ethiopian year, newest first.
+  List<String> _supportYearsFrom(Iterable<DocumentSnapshot> docs) {
+    final years = <String>{
+      gicCurrentSupportYear().toString(),
+      ..._customSupportYears,
+    };
+    for (final doc in docs) {
+      final data = doc.data() as Map<String, dynamic>?;
+      final year = gicNormalizeYear(data?['supportYear']);
+      if (year.isNotEmpty) years.add(year);
+    }
+    years.removeAll(_deletedSupportYears);
+    final list = years.toList()..sort((a, b) => b.compareTo(a));
+    return list;
+  }
+
+  Future<void> _loadSupportYearConfig() async {
+    final config = await SupportYearConfig.load();
+    if (!mounted) return;
+    setState(() {
+      _customSupportYears.addAll(config.customYears);
+      _deletedSupportYears.addAll(config.deletedYears);
+    });
+  }
+
+  Future<void> _saveSupportYearConfig() => SupportYearConfig(
+        customYears: _customSupportYears,
+        deletedYears: _deletedSupportYears,
+      ).save();
+
+  // --- Registry sector/category tabs ---
+  /// Category tabs for one support year: Construction and Trade first, then
+  /// every custom category added on that year's tab bar.
+  List<String> _sectorTabsFor(String year) {
+    final tabs = <String>{..._defaultSectorTabs};
+    if (year != allSupportYears) {
+      tabs.addAll(_customSectorTabs[year] ?? const <String>{});
+    }
+    return tabs.toList();
+  }
+
+  /// Switch the active year tab and re-scope the category filter. All Years
+  /// hides the category tabs, so its category filter is cleared.
+  void _selectSupportYear(String year) {
+    setState(() {
+      _selectedSupportYear = year;
+      _registryPage = 0;
+      _sectorTab = year == allSupportYears ? '' : _sectorTabsFor(year).first;
+    });
+  }
+
+  Future<void> _loadSectorTabConfig() async {
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('settings')
+          .doc('sector_tabs')
+          .get();
+      final raw = doc.data()?['tabs'];
+      if (raw is Map) {
+        final loaded = <String, Set<String>>{};
+        raw.forEach((key, value) {
+          final year = gicNormalizeYear(key);
+          if (year.isEmpty || value is! List) return;
+          final tabs = value
+              .map((e) => e.toString().trim())
+              .where((e) => e.isNotEmpty)
+              .toSet();
+          if (tabs.isNotEmpty) loaded[year] = tabs;
+        });
+        if (!mounted) return;
+        setState(() => _customSectorTabs.addAll(loaded));
+      }
+    } catch (_) {
+      // Custom categories are optional; defaults still work offline.
+    }
+  }
+
+  Future<void> _saveSectorTabConfig() async {
+    try {
+      await FirebaseFirestore.instance
+          .collection('settings')
+          .doc('sector_tabs')
+          .set({
+        'tabs': {
+          for (final entry in _customSectorTabs.entries)
+            entry.key: entry.value.toList()..sort(),
+        },
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+    } catch (_) {
+      // The tab bar still works from local state when the write fails.
+    }
+  }
+
+  Future<void> _addSectorTab(String year) async {
+    final category = await showDialog<String>(
+      context: context,
+      builder: (_) => _SectorTabDialog(
+        year: year,
+        existingTabs: _sectorTabsFor(year),
+      ),
+    );
+    if (category == null || !mounted) return;
+    setState(() {
+      _customSectorTabs.putIfAbsent(year, () => <String>{}).add(category);
+      _sectorTab = category;
+      _registryPage = 0;
+    });
+    await _saveSectorTabConfig();
+  }
+
+  Future<void> _addSupportYear(List<String> existingYears) async {
+    final year = await showAddSupportYearDialog(context,
+        existingYears: existingYears);
+    if (year == null || !mounted) return;
+    setState(() {
+      _customSupportYears.add(year);
+      _deletedSupportYears.remove(year);
+      _selectedSupportYear = year;
+      _sectorTab = _sectorTabsFor(year).first;
+      _registryPage = 0;
+    });
+    await _saveSupportYearConfig();
+  }
+
+  Future<void> _editSupportYear(
+      String year, List<String> existingYears) async {
+    final updated = await showEditSupportYearDialog(
+      context,
+      currentYear: year,
+      existingYears: existingYears,
+    );
+    if (updated == null || updated == year || !mounted) return;
+    setState(() {
+      if (_customSupportYears.remove(year)) {
+        _customSupportYears.add(updated);
+      }
+      _deletedSupportYears.remove(updated);
+      // Custom category tabs travel with the renamed year.
+      final movedTabs = _customSectorTabs.remove(year);
+      if (movedTabs != null) {
+        _customSectorTabs.putIfAbsent(updated, () => <String>{}).addAll(movedTabs);
+      }
+      // Keep the edited year selected under its new value.
+      if (_selectedSupportYear == year) {
+        _selectedSupportYear = updated;
+        _sectorTab = _sectorTabsFor(updated).first;
+      }
+      _registryPage = 0;
+    });
+    await _saveSupportYearConfig();
+    await _saveSectorTabConfig();
+    await renameSupportYearRecords(year, updated);
+  }
+
+  Future<void> _deleteSupportYear(String year) async {
+    final confirmed = await showDeleteSupportYearDialog(context, year: year);
+    if (!confirmed || !mounted) return;
+    setState(() {
+      _customSupportYears.remove(year);
+      // Hide the tab even when records still reference the year.
+      _deletedSupportYears.add(year);
+      _customSectorTabs.remove(year);
+      if (_selectedSupportYear == year) {
+        _selectedSupportYear = allSupportYears;
+        _sectorTab = '';
+      }
+      _registryPage = 0;
+    });
+    await _saveSupportYearConfig();
+    await _saveSectorTabConfig();
+  }
+
+  // --- Field support reports: year tab management ---
+  Future<void> _loadReportYearConfig() async {
+    final config =
+        await SupportYearConfig.load(docId: SupportYearConfig.reportsDocument);
+    if (!mounted) return;
+    setState(() {
+      _reportCustomYears.addAll(config.customYears);
+      _reportDeletedYears.addAll(config.deletedYears);
+    });
+  }
+
+  Future<void> _saveReportYearConfig() => SupportYearConfig(
+        customYears: _reportCustomYears,
+        deletedYears: _reportDeletedYears,
+      ).save(docId: SupportYearConfig.reportsDocument);
+
+  Future<void> _addReportYear(List<String> existingYears) async {
+    final year = await showAddSupportYearDialog(context,
+        existingYears: existingYears);
+    if (year == null || !mounted) return;
+    setState(() {
+      _reportCustomYears.add(year);
+      _reportDeletedYears.remove(year);
+      _reportYear = year;
+    });
+    await _saveReportYearConfig();
+  }
+
+  Future<void> _editReportYear(String year, List<String> existingYears) async {
+    final updated = await showEditSupportYearDialog(
+      context,
+      currentYear: year,
+      existingYears: existingYears,
+    );
+    if (updated == null || updated == year || !mounted) return;
+    setState(() {
+      _reportCustomYears.add(updated);
+      _reportDeletedYears.remove(updated);
+      // Hide the old tab until its reports are retagged.
+      _reportDeletedYears.add(year);
+      // Keep the edited year selected under its new value.
+      if (_reportYear == year) _reportYear = updated;
+    });
+    await _saveReportYearConfig();
+    await renameSupportReportYears(year, updated);
+  }
+
+  Future<void> _deleteReportYear(String year) async {
+    final confirmed = await showDeleteSupportYearDialog(context, year: year);
+    if (!confirmed || !mounted) return;
+    setState(() {
+      _reportCustomYears.remove(year);
+      // Hide the tab even when reports still carry that year.
+      _reportDeletedYears.add(year);
+      if (_reportYear == year) _reportYear = allSupportYears;
+    });
+    await _saveReportYearConfig();
+  }
+
+  // Open the dynamic report generator for the enterprises currently in scope.
+  void _openEnterpriseReports(List<DocumentSnapshot> docs,
+      {Map<String, dynamic>? initialData, String? initialId}) {
+    final user = FirebaseAuth.instance.currentUser;
+    final String displayName = (user?.displayName ?? '').trim();
+    showEnterpriseReportGenerator(
+      context,
+      enterprises: docs
+          .map((d) => ReportEnterprise(
+              id: d.id,
+              data: (d.data() as Map<String, dynamic>?) ?? const <String, dynamic>{}))
+          .toList(),
+      activeSupportYear: _selectedSupportYear == allSupportYears
+          ? gicCurrentSupportYear().toString()
+          : _selectedSupportYear,
+      availableYears: _supportYearsFrom(docs),
+      initialEnterprise: initialData == null
+          ? null
+          : ReportEnterprise(id: initialId ?? '', data: initialData),
+      preparedByName:
+          displayName.isEmpty ? (user?.email ?? 'Dean') : displayName,
+      preparedByRole: 'Dean',
+      preparedByDepartment: 'College Administration',
+    );
+  }
+
+  Future<void> _toggleModel(DocumentSnapshot doc, Map<String, dynamic> data) async {
+    final bool oldModel = (data['isModel'] ?? false) == true;
+    final bool newModel = !oldModel;
+    final String current = gicProgressionOf(data);
+    final String next = newModel
+        ? gicModelProgression
+        : (current == gicModelProgression ? gicActiveProgression : current);
+    await doc.reference.update({
+      'isModel': newModel,
+      'progressionStatus': next,
+      'updatedBy': FirebaseAuth.instance.currentUser?.email ?? 'Unknown user',
+      'auditHistory': FieldValue.arrayUnion([
+        _auditEntry('modelStatus', oldModel ? 'Model' : 'Standard',
+            newModel ? 'Model' : 'Standard'),
+        if (next != current) _auditEntry('progressionStatus', current, next),
+      ]),
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  // Compact comparison of the active Support Year against the previous year.
+  Widget? _buildYearComparison(List<DocumentSnapshot> deptDocs) {
+    final int? active = int.tryParse(_selectedSupportYear);
+    if (active == null) return null;
+    final String previous = (active - 1).toString();
+
+    List<DocumentSnapshot> forYear(String year) => deptDocs
+        .where((d) =>
+            gicNormalizeYear((d.data() as Map<String, dynamic>?)?['supportYear']) ==
+            year)
+        .toList();
+
+    int maleOf(List<DocumentSnapshot> docs) => docs.fold(
+        0,
+        (acc, d) =>
+            acc +
+            (((d.data() as Map<String, dynamic>?)?['maleCount'] as num?)
+                    ?.toInt() ??
+                0));
+    int femaleOf(List<DocumentSnapshot> docs) => docs.fold(
+        0,
+        (acc, d) =>
+            acc +
+            (((d.data() as Map<String, dynamic>?)?['femaleCount'] as num?)
+                    ?.toInt() ??
+                0));
+    int modelOf(List<DocumentSnapshot> docs) => docs
+        .where((d) => (d.data() as Map<String, dynamic>?)?['isModel'] == true)
+        .length;
+
+    try {
+      final current = forYear(active.toString());
+      final prior = forYear(previous);
+      final int cMale = maleOf(current);
+      final int cFemale = femaleOf(current);
+      final int pMale = maleOf(prior);
+      final int pFemale = femaleOf(prior);
+      return SupportYearComparisonStrip(
+        activeYear: active.toString(),
+        previousYear: previous,
+        enterprises: current.length,
+        previousEnterprises: prior.length,
+        male: cMale,
+        previousMale: pMale,
+        female: cFemale,
+        previousFemale: pFemale,
+        total: cMale + cFemale,
+        previousTotal: pMale + pFemale,
+        model: modelOf(current),
+        previousModel: modelOf(prior),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
  Widget _buildEnterpriseDatabase() {
+  final bool narrow = MediaQuery.sizeOf(context).width < AppPalette.mobileBreakpoint;
+  final double gutter = AppPalette.pageGutter(context);
   return Container(
-    margin: const EdgeInsets.all(30),
-    padding: const EdgeInsets.all(25),
+    margin: EdgeInsets.all(gutter),
+    padding: EdgeInsets.all(narrow ? 16 : 25),
     decoration: BoxDecoration(
       color: Colors.white,
       borderRadius: BorderRadius.circular(15),
@@ -754,11 +1973,11 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
           alignment: WrapAlignment.spaceBetween,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            const Text("Enterprise Registry", 
-                style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
-            
+            Text("Enterprise Registry",
+                style: TextStyle(fontSize: narrow ? 19 : 22, fontWeight: FontWeight.bold)),
+
             SizedBox(
-              width: 300,
+              width: narrow ? double.infinity : 280,
               child: TextField(
                 controller: _searchController,
                 decoration: InputDecoration(
@@ -766,32 +1985,65 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
                   prefixIcon: const Icon(Icons.search, size: 20),
                   contentPadding: const EdgeInsets.symmetric(vertical: 0),
                   border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                  suffixIcon: _searchQuery.isNotEmpty 
+                  suffixIcon: _searchQuery.isNotEmpty
                     ? IconButton(
-                        icon: const Icon(Icons.clear), 
+                        icon: const Icon(Icons.clear),
                         onPressed: () {
                           _searchController.clear();
-                          setState(() => _searchQuery = "");
-                        }) 
+                          setState(() {
+                            _searchQuery = "";
+                            _registryPage = 0;
+                          });
+                        })
                     : null,
                 ),
                 onChanged: (value) {
-                  setState(() => _searchQuery = value.toLowerCase());
+                  setState(() {
+                    _searchQuery = value.toLowerCase();
+                    _registryPage = 0;
+                  });
                 },
+              ),
+            ),
+
+            // Optional department filter — the Dean sees every department.
+            SizedBox(
+              width: narrow ? double.infinity : 190,
+              child: DropdownButtonFormField<String>(
+                initialValue: _deptFilter,
+                isExpanded: true,
+                decoration: InputDecoration(
+                  labelText: "Department",
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+                items: [
+                  const DropdownMenuItem(value: 'All', child: Text("All Departments")),
+                  for (final d in _collegeDepartments)
+                    DropdownMenuItem(value: d, child: Text(d, overflow: TextOverflow.ellipsis)),
+                ],
+                onChanged: (v) => setState(() {
+                  _deptFilter = v ?? 'All';
+                  _registryPage = 0;
+                }),
               ),
             ),
 
             GradientButton(
               label: "New Enterprise",
               icon: Icons.add,
-              width: 180,
+              width: narrow ? double.infinity : 170,
               height: 46,
               fontSize: 13,
               onPressed: _showAddEnterpriseForm,
             ),
           ],
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 16),
+
+        // --- DYNAMIC YEAR REPORT BANNER ---
+        SupportYearReportBanner(selectedYear: _selectedSupportYear),
+        const SizedBox(height: 16),
 
         // --- FILTERED DATA TABLE ---
         Expanded(
@@ -803,81 +2055,175 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
             builder: (context, snapshot) {
               if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
 
-              final filteredDocs = snapshot.data!.docs.where((doc) {
+              final allDocs = snapshot.data!.docs;
+              final years = _supportYearsFrom(allDocs);
+
+              // Department filter (Dean sees all departments by default).
+              final deptDocs = allDocs.where((doc) {
+                final data = doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+                return _deptFilter == 'All' ||
+                    (data['department'] ?? '').toString() == _deptFilter;
+              }).toList();
+
+              // Year tab filter.
+              final yearDocs = _selectedSupportYear == allSupportYears
+                  ? deptDocs
+                  : deptDocs.where((doc) {
+                      final data = doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+                      return gicNormalizeYear(data['supportYear']) == _selectedSupportYear;
+                    }).toList();
+
+              // Year-scoped sector/category filter. All Years browses every
+              // enterprise; a specific year shows one category at a time.
+              final bool categoryScoped =
+                  _selectedSupportYear != allSupportYears;
+              final categoryDocs = !categoryScoped
+                  ? yearDocs
+                  : yearDocs.where((doc) {
+                      final data = doc.data() as Map<String, dynamic>? ??
+                          const <String, dynamic>{};
+                      return _enterpriseMatchesCategory(data, _sectorTab);
+                    }).toList();
+
+              final filteredDocs = categoryDocs.where((doc) {
                 final data = doc.data() as Map<String, dynamic>;
                 final name = (data['entName'] ?? "").toString().toLowerCase();
                 final lmis = (data['lmis'] ?? "").toString().toLowerCase();
                 return name.contains(_searchQuery) || lmis.contains(_searchQuery);
               }).toList();
 
+              // Paginate the category view so one category page stays readable
+              // instead of stacking every sector together.
+              final int pageCount = categoryScoped
+                  ? ((filteredDocs.length + _registryPageSize - 1) ~/
+                          _registryPageSize)
+                      .clamp(1, 9999)
+                  : 1;
+              final int page =
+                  categoryScoped ? _registryPage.clamp(0, pageCount - 1) : 0;
+              final int pageStart = page * _registryPageSize;
+              final pageDocs = categoryScoped
+                  ? filteredDocs.skip(pageStart).take(_registryPageSize).toList()
+                  : filteredDocs;
+
+              final Widget? yearComparison = _buildYearComparison(deptDocs);
+
               return Column(
                 children: [
+                  if (yearComparison != null) yearComparison,
+                  if (categoryScoped) _buildSectorTabBar(),
                   Expanded(
-                    child: filteredDocs.isEmpty 
-                      ? Center(child: Text("No enterprises found matching '$_searchQuery'"))
-                      : SingleChildScrollView(
-                          scrollDirection: Axis.vertical,
-                          child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: DataTable(
-                              columns: const [
-                                DataColumn(label: Text("LMIS #")),
-                                DataColumn(label: Text("Name")),
-                                DataColumn(label: Text("Sector")),
-                                DataColumn(label: Text("Model?")),
-                                DataColumn(label: Text("Actions")),
-                              ],
-                              rows: filteredDocs.map((doc) {
-                                final data = doc.data() as Map<String, dynamic>;
-                                bool isModel = data['isModel'] ?? false;
-                                return DataRow(cells: [
-                                  DataCell(Text(data['lmis'] ?? "")),
-                                  DataCell(Text(data['entName'] ?? "")),
-                                  DataCell(Text(data['sector'] ?? "")),
-                                  DataCell(IconButton(
-                                    icon: Icon(isModel ? Icons.star : Icons.star_border, color: Colors.amber),
-                                    onPressed: () => doc.reference.update({'isModel': !isModel}),
-                                  )),
-                                  DataCell(Row(mainAxisSize: MainAxisSize.min, children: [
-                                    _actionIcon(Icons.visibility_rounded, "View Details",
-                                        const Color(0xFF2563EB), () => _showEnterpriseDetails(data)),
-                                    const SizedBox(width: 6),
-                                    _actionIcon(Icons.edit_rounded, "Edit Enterprise",
-                                        const Color(0xFF0D9488), () => _showEditEnterpriseDialog(doc, data)),
-                                    const SizedBox(width: 6),
-                                    _actionIcon(Icons.delete_rounded, "Delete Enterprise",
-                                        const Color(0xFFDC2626), () => _confirmDeleteEnterprise(doc, data)),
-                                  ])),
-                                ]);
-                              }).toList(),
-                            ),
-                          ),
-                        ),
+                    child: filteredDocs.isEmpty
+                      ? EnterpriseRegistryEmptyState(
+                          title: _searchQuery.isNotEmpty
+                              ? "No enterprises found matching '$_searchQuery'"
+                              : _selectedSupportYear == allSupportYears
+                                  ? "No enterprises registered yet."
+                                  : "No ${_sectorTab.isEmpty ? '' : '$_sectorTab '}enterprises found for $_selectedSupportYear ዓ.ም.",
+                          subtitle: "Try another year tab, or clear the search and filters.",
+                          actions: [
+                            if (_searchQuery.isNotEmpty)
+                              OutlinedButton.icon(
+                                onPressed: () {
+                                  _searchController.clear();
+                                  setState(() {
+                                    _searchQuery = "";
+                                    _registryPage = 0;
+                                  });
+                                },
+                                icon: const Icon(Icons.clear, size: 16),
+                                label: const Text("Clear Search"),
+                              ),
+                            if (_selectedSupportYear != allSupportYears)
+                              OutlinedButton.icon(
+                                onPressed: () => _selectSupportYear(allSupportYears),
+                                icon: const Icon(Icons.calendar_view_month, size: 16),
+                                label: const Text("View All Years"),
+                              ),
+                            if (_deptFilter != 'All')
+                              OutlinedButton.icon(
+                                onPressed: () => setState(() => _deptFilter = 'All'),
+                                icon: const Icon(Icons.filter_alt_off, size: 16),
+                                label: const Text("Clear Department"),
+                              ),
+                          ],
+                        )
+                      : _buildEnterpriseRecords(pageDocs, deptDocs,
+                          startIndex: pageStart),
                   ),
-                  
+                  if (categoryScoped && pageCount > 1)
+                    _buildRegistryPager(page, pageCount, filteredDocs.length),
+
                   // --- THE COUNTER FOOTER ---
                   const Divider(),
                   Padding(
                     padding: const EdgeInsets.only(top: 10),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Expanded(
-                          child: Text(
-                          _searchQuery.isEmpty 
-                            ? "Total Records: ${snapshot.data!.docs.length}"
-                            : "Found ${filteredDocs.length} of ${snapshot.data!.docs.length} enterprises",
-                          style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey),
-                          ),
+                    child: narrow
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              _searchQuery.isEmpty
+                                ? "Total Records: ${categoryDocs.length}"
+                                : "Found ${filteredDocs.length} of ${categoryDocs.length} enterprises",
+                              style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey),
+                            ),
+                            const SizedBox(height: 4),
+                            TextButton.icon(
+                              onPressed: () => _openEnterpriseReports(deptDocs),
+                              icon: const Icon(Icons.summarize_outlined),
+                              label: const Text("Generate Report"),
+                            ),
+                            TextButton.icon(
+                              onPressed: () => _exportToExcel(supportYear: _selectedSupportYear),
+                              icon: const Icon(Icons.file_download),
+                              label: Text(_selectedSupportYear == allSupportYears
+                                  ? "Export to Excel"
+                                  : "Export $_selectedSupportYear to Excel"),
+                            ),
+                          ],
+                        )
+                      : Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                _searchQuery.isEmpty
+                                  ? "Total Records: ${categoryDocs.length}"
+                                  : "Found ${filteredDocs.length} of ${categoryDocs.length} enterprises",
+                                style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey),
+                              ),
+                            ),
+                            Wrap(
+                              spacing: 4,
+                              alignment: WrapAlignment.end,
+                              children: [
+                                TextButton.icon(
+                                  onPressed: () => _openEnterpriseReports(deptDocs),
+                                  icon: const Icon(Icons.summarize_outlined),
+                                  label: const Text("Generate Report"),
+                                ),
+                                TextButton.icon(
+                                  onPressed: () => _exportToExcel(supportYear: _selectedSupportYear),
+                                  icon: const Icon(Icons.file_download),
+                                  label: Text(_selectedSupportYear == allSupportYears
+                                      ? "Export to Excel"
+                                      : "Export $_selectedSupportYear to Excel"),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
-                        // Quick access to your export logic
-                        TextButton.icon(
-                          onPressed: _exportToExcel,
-                          icon: const Icon(Icons.file_download),
-                          label: const Text("Export to Excel"),
-                        ),
-                      ],
-                    ),
+                  ),
+
+                  // --- EXCEL-STYLE YEAR TABS (docked at the card bottom) ---
+                  SupportYearTabBar(
+                    years: years,
+                    selectedYear: _selectedSupportYear,
+                    onYearSelected: _selectSupportYear,
+                    onAddYear: () => _addSupportYear(years),
+                    onYearEdit: (year) => _editSupportYear(year, years),
+                    onYearDelete: _deleteSupportYear,
                   ),
                 ],
               );
@@ -888,10 +2234,282 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
     ),
   );
 }
+
+  /// Category tab bar shown above the registry when a specific support year is
+  /// selected: Construction, Trade, any custom categories for that year, and
+  /// a "+" to add another one.
+  Widget _buildSectorTabBar() {
+    final tabs = _sectorTabsFor(_selectedSupportYear);
+    return Container(
+      height: 46,
+      margin: const EdgeInsets.only(bottom: 12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Row(
+        children: [
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 12),
+            child: Icon(Icons.category_outlined,
+                size: 16, color: Color(0xFF64748B)),
+          ),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final tab in tabs) _sectorTabChip(tab),
+                  Tooltip(
+                    message: 'Add a category for $_selectedSupportYear ዓ.ም',
+                    child: InkWell(
+                      onTap: () => _addSectorTab(_selectedSupportYear),
+                      child: Container(
+                        width: 44,
+                        height: 44,
+                        alignment: Alignment.center,
+                        child: const Icon(Icons.add_rounded,
+                            size: 20, color: Color(0xFF475569)),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sectorTabChip(String tab) {
+    final bool active = tab == _sectorTab;
+    return Tooltip(
+      message: 'Show $tab enterprises for $_selectedSupportYear ዓ.ም',
+      child: InkWell(
+        onTap: () => setState(() {
+          _sectorTab = tab;
+          _registryPage = 0;
+        }),
+        child: Container(
+          height: 46,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: active ? Colors.white : Colors.transparent,
+            border: Border(
+              right: const BorderSide(color: Color(0xFFE2E8F0)),
+              bottom: BorderSide(
+                color: active
+                    ? AppPalette.primary
+                    : Colors.transparent,
+                width: 3,
+              ),
+            ),
+          ),
+          child: Text(
+            tab,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: active ? FontWeight.w800 : FontWeight.w500,
+              color: active
+                  ? AppPalette.primary
+                  : const Color(0xFF475569),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// A free-text sector matches a category tab when equal or containing it;
+  /// records with no sector fall back to their owning department.
+  bool _enterpriseMatchesCategory(
+      Map<String, dynamic> data, String category) {
+    final target = category.trim().toLowerCase();
+    if (target.isEmpty) return true;
+    final sector = (data['sector'] ?? '').toString().trim().toLowerCase();
+    if (sector.isNotEmpty) {
+      return sector == target || sector.contains(target);
+    }
+    final department =
+        (data['department'] ?? '').toString().trim().toLowerCase();
+    return department == target || department.contains(target);
+  }
+
+  Widget _buildRegistryPager(int page, int pageCount, int total) {
+    final int from = page * _registryPageSize + 1;
+    final int to = ((page + 1) * _registryPageSize).clamp(0, total);
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Wrap(
+        alignment: WrapAlignment.end,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 6,
+        runSpacing: 4,
+        children: [
+          Text(
+            '$from–$to of $total',
+            style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+          ),
+          IconButton(
+            tooltip: 'Previous page',
+            visualDensity: VisualDensity.compact,
+            iconSize: 20,
+            icon: const Icon(Icons.chevron_left_rounded),
+            onPressed: page > 0
+                ? () => setState(() => _registryPage = page - 1)
+                : null,
+          ),
+          Text(
+            'Page ${page + 1} of $pageCount',
+            style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFF475569)),
+          ),
+          IconButton(
+            tooltip: 'Next page',
+            visualDensity: VisualDensity.compact,
+            iconSize: 20,
+            icon: const Icon(Icons.chevron_right_rounded),
+            onPressed: page < pageCount - 1
+                ? () => setState(() => _registryPage = page + 1)
+                : null,
+          ),
+        ],
+      ),
+    );
+  }
+
+  // Registry records: a compact card list on phones, the full table on larger
+  // screens (the table itself scrolls horizontally when needed).
+  Widget _buildEnterpriseRecords(
+      List<DocumentSnapshot> filteredDocs, List<DocumentSnapshot> deptDocs,
+      {int startIndex = 0}) {
+    final bool narrow = MediaQuery.sizeOf(context).width < 700;
+    if (narrow) {
+      return ListView.builder(
+        padding: const EdgeInsets.only(bottom: 8),
+        itemCount: filteredDocs.length,
+        itemBuilder: (context, index) {
+          final doc = filteredDocs[index];
+          final data = doc.data() as Map<String, dynamic>;
+          return EnterpriseMobileCard(
+            index: startIndex + index,
+            data: data,
+            onToggleModel: () => _toggleModel(doc, data),
+            actions: [
+              EnterpriseMobileAction(
+                  icon: Icons.visibility_rounded,
+                  tooltip: 'View Details',
+                  color: const Color(0xFF2563EB),
+                  onPressed: () => _showEnterpriseDetails(data)),
+              EnterpriseMobileAction(
+                  icon: Icons.edit_rounded,
+                  tooltip: 'Edit / Update Progress',
+                  color: const Color(0xFF0D9488),
+                  onPressed: () => _showEditEnterpriseDialog(doc, data)),
+              EnterpriseMobileAction(
+                  icon: Icons.summarize_outlined,
+                  tooltip: 'Generate Report',
+                  color: const Color(0xFF7C3AED),
+                  onPressed: () => _openEnterpriseReports(deptDocs,
+                      initialData: data, initialId: doc.id)),
+              EnterpriseMobileAction(
+                  icon: Icons.delete_rounded,
+                  tooltip: 'Delete Enterprise',
+                  color: const Color(0xFFDC2626),
+                  onPressed: () => _confirmDeleteEnterprise(doc, data)),
+            ],
+          );
+        },
+      );
+    }
+    return                       SingleChildScrollView(
+                          scrollDirection: Axis.vertical,
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: DataTable(
+                              headingRowColor: WidgetStateProperty.all(const Color(0xFFF1F5F9)),
+                              columnSpacing: 22,
+                              columns: const [
+                                DataColumn(label: Text("#", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("LMIS #", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("የኢንተርፕራይዙ ስም / Enterprise Name", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("የሙያ ዘርፍ / Sector", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("Owning Department", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("ወ / Male", style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+                                DataColumn(label: Text("ሴ / Female", style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+                                DataColumn(label: Text("ድ / Total", style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
+                                DataColumn(label: Text("ቆይታ / Progression", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("Capital (Initial / Current)", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("የተወካይ ስም / Representative", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("ስልክ ቁጥር / Phone", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("ወረዳ / Woreda", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("ልዩ ቦታ / Location", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("Model?", style: TextStyle(fontWeight: FontWeight.bold))),
+                                DataColumn(label: Text("Actions", style: TextStyle(fontWeight: FontWeight.bold))),
+                              ],
+                              rows: filteredDocs.asMap().entries.map((entry) {
+                                final int index = entry.key;
+                                final doc = entry.value;
+                                final data = doc.data() as Map<String, dynamic>;
+                                final bool isModel = data['isModel'] ?? false;
+                                final int male = (data['maleCount'] as num?)?.toInt() ?? 0;
+                                final int female = (data['femaleCount'] as num?)?.toInt() ?? 0;
+                                final String lat = (data['lat'] ?? '').toString();
+                                final String lng = (data['lng'] ?? '').toString();
+                                return DataRow(cells: [
+                                  DataCell(Text("${startIndex + index + 1}")),
+                                  DataCell(Text((data['lmis'] ?? "").toString())),
+                                  DataCell(Text((data['entName'] ?? "").toString(),
+                                      style: const TextStyle(fontWeight: FontWeight.w600))),
+                                  DataCell(Text((data['sector'] ?? "").toString())),
+                                  DataCell(Text((data['department'] ?? "—").toString())),
+                                  DataCell(Text("$male")),
+                                  DataCell(Text("$female")),
+                                  DataCell(Text("${male + female}",
+                                      style: const TextStyle(fontWeight: FontWeight.bold))),
+                                  DataCell(gicProgressionCell(data)),
+                                  DataCell(gicCapitalCell(data)),
+                                  DataCell(Text((data['repName'] ?? "").toString())),
+                                  DataCell(Text((data['phone'] ?? "").toString())),
+                                  DataCell(Text((data['woreda'] ?? "").toString())),
+                                  DataCell(Text(
+                                    lat.isEmpty && lng.isEmpty ? "—" : "$lat, $lng",
+                                    style: const TextStyle(fontSize: 12, color: Colors.blueGrey),
+                                  )),
+                                  DataCell(IconButton(
+                                    icon: Icon(isModel ? Icons.star : Icons.star_border, color: Colors.amber),
+                                    onPressed: () => _toggleModel(doc, data),
+                                  )),
+                                  DataCell(Row(mainAxisSize: MainAxisSize.min, children: [
+                                    _actionIcon(Icons.visibility_rounded, "View Details",
+                                        const Color(0xFF2563EB), () => _showEnterpriseDetails(data)),
+                                    const SizedBox(width: 6),
+                                    _actionIcon(Icons.edit_rounded, "Edit / Update Progress",
+                                        const Color(0xFF0D9488), () => _showEditEnterpriseDialog(doc, data)),
+                                    const SizedBox(width: 6),
+                                    _actionIcon(Icons.summarize_outlined, "Generate Report",
+                                        const Color(0xFF7C3AED), () => _openEnterpriseReports(deptDocs,
+                                            initialData: data, initialId: doc.id)),
+                                    const SizedBox(width: 6),
+                                    _actionIcon(Icons.delete_rounded, "Delete Enterprise",
+                                        const Color(0xFFDC2626), () => _confirmDeleteEnterprise(doc, data)),
+                                  ])),
+                                ]);
+                              }).toList(),
+                            ),
+                          ),
+                        );
+  }
   Widget _buildModelEnterpriseView() {
+  final bool narrow = MediaQuery.sizeOf(context).width < 700;
   return Container(
-    margin: const EdgeInsets.all(30),
-    padding: const EdgeInsets.all(25),
+    margin: EdgeInsets.all(narrow ? 12 : 30),
+    padding: EdgeInsets.all(narrow ? 12 : 25),
     decoration: BoxDecoration(
       color: Colors.white,
       borderRadius: BorderRadius.circular(15),
@@ -1085,11 +2703,11 @@ Widget _buildSummaryCards() {
           // --- 3. RETURN THE UI ---
           return Row(
             children: [
-              _kpiCard("Total Enterprises", totalEnterprises.toString(), Icons.business, Colors.blue),
+              Expanded(child: _kpiCard("Total Enterprises", totalEnterprises.toString(), Icons.business, Colors.blue)),
               const SizedBox(width: 20),
-              _kpiCard("Tech Transfers", techTransfers.toString(), Icons.bolt, Colors.orange),
+              Expanded(child: _kpiCard("Tech Transfers", techTransfers.toString(), Icons.bolt, Colors.orange)),
               const SizedBox(width: 20),
-              _kpiCard("Staff on Field", activeStaff.toString(), Icons.person_pin_circle, Colors.green),
+              Expanded(child: _kpiCard("Staff on Field", activeStaff.toString(), Icons.person_pin_circle, Colors.green)),
             ],
           );
         },
@@ -1102,8 +2720,11 @@ void _deleteStaff(String docId, String name) {
     context: context,
     builder: (context) => AlertDialog(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-      title: const Text("Delete Expert?", textAlign: TextAlign.center),
-      content: Text("Are you sure you want to remove $name from the system? This cannot be undone."),
+      title: const Text("Delete Staff Member?", textAlign: TextAlign.center),
+      content: Text(
+          "Are you sure you want to remove $name from the staff directory?\n\n"
+          "This deletes their profile and directory access and cannot be undone. "
+          "Their existing tasks and support reports are kept for your records."),
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: const Text("Cancel", style: TextStyle(color: AppPalette.textMuted))),
         GradientButton(
@@ -1164,14 +2785,12 @@ void _editStaff(DocumentSnapshot doc) {
   );
 }
  Widget _kpiCard(String title, String value, IconData icon, Color color) {
-  return Expanded(
-    child: MetricCard(
-      title: title,
-      value: value,
-      subtitle: '',
-      icon: icon,
-      color: color,
-    ),
+  return MetricCard(
+    title: title,
+    value: value,
+    subtitle: '',
+    icon: icon,
+    color: color,
   );
 }
 
@@ -1198,8 +2817,19 @@ Widget _chartContainer(String title, Widget chart) {
     return const Center(child: Text("Welcome to GIC EFOMIS", style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)));
   }
 Widget _buildSupportReportsView() {
+  final bool narrow =
+      MediaQuery.sizeOf(context).width < AppPalette.mobileBreakpoint;
+  final double gutter = AppPalette.pageGutter(context);
   return Container(
-    margin: const EdgeInsets.all(30),
+    margin: EdgeInsets.all(gutter),
+    padding: EdgeInsets.all(narrow ? 16 : 25),
+    decoration: BoxDecoration(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(15),
+      boxShadow: [
+        BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 10)
+      ],
+    ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1208,102 +2838,109 @@ Widget _buildSupportReportsView() {
           title: "Field Support Reports",
           subtitle: "Completed visit reports submitted by field experts.",
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 16),
         Expanded(
           child: StreamBuilder<QuerySnapshot>(
-            stream: FirebaseFirestore.instance
-                .collection('expert_plans')
-                .where('status', isEqualTo: 'Completed')
-                .orderBy('reportDate', descending: true) 
-                .snapshots(),
+            stream: _supportReportsStream,
             builder: (context, snapshot) {
-              // 1. Loading State
               if (snapshot.connectionState == ConnectionState.waiting) {
                 return const Center(child: CircularProgressIndicator());
               }
-
-              // 2. Error State
               if (snapshot.hasError) {
-                return Center(child: Text("Error loading reports: ${snapshot.error}"));
-              }
-
-              // 3. Empty State
-              final docs = snapshot.data?.docs ?? [];
-              if (docs.isEmpty) {
                 return Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.assignment_turned_in_outlined, size: 60, color: Colors.grey[400]),
-                      const SizedBox(height: 10),
-                      Text("No completed reports available yet.", 
-                        style: TextStyle(color: Colors.grey[600], fontSize: 16)),
-                    ],
-                  ),
-                );
+                    child: Text("Error loading reports: ${snapshot.error}"));
               }
 
-              // 4. Data List
-              return ListView.separated(
-                itemCount: docs.length,
-                separatorBuilder: (context, index) => const SizedBox(height: 15),
-                itemBuilder: (context, index) {
-                  var data = docs[index].data() as Map<String, dynamic>;
-                  
-                  // --- FIX: SAFE DATE FORMATTING LOGIC ---
-                  String displayDate = "No Date";
-                  var rawDate = data['reportDate'];
-                  
-                  if (rawDate is Timestamp) {
-                    DateTime dt = rawDate.toDate();
-                    displayDate = "${dt.day}/${dt.month}/${dt.year}";
-                  } else if (rawDate is String) {
-                    displayDate = rawDate;
-                  }
-                  // ---------------------------------------
+              final docs = snapshot.data?.docs ?? [];
 
-                  return HoverCard(
-                    padding: EdgeInsets.zero,
-                    radius: 12,
-                    child: ListTile(
-                      contentPadding: const EdgeInsets.all(15),
-                      leading: IconBubble(icon: Icons.description, color: AppPalette.primary, size: 42),
-                      title: Text(
-                        data['targetEnterprise'] ?? "Unknown Enterprise",
-                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                      ),
-                      subtitle: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const SizedBox(height: 5),
-                          if ((data['reportTemplate'] ?? '').toString().isNotEmpty)
-                            Text("Format: ${data['reportTemplate']}",
-                                style: const TextStyle(
-                                    fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
-                          if (!_deanTemplateSectionsEmpty(data))
-                            ..._deanTemplateSections(data)
-                          else
-                            Text(data['finalReport'] ?? 'No details provided.',
-                              style: TextStyle(color: Colors.grey[800], height: 1.4)),
-                          const Divider(height: 20),
-                          Row(
-                            children: [
-                              const Icon(Icons.person_outline, size: 14, color: Colors.blueGrey),
-                              const SizedBox(width: 5),
-                              Text("Submitted by: ${data['submittedBy'] ?? 'Unknown'}",
-                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
-                              const Spacer(),
-                              const Icon(Icons.calendar_today, size: 14, color: Colors.blueGrey),
-                              const SizedBox(width: 5),
-                              // --- DISPLAYING THE FIXED DATE STRING ---
-                              Text(displayDate, style: const TextStyle(fontSize: 12, color: Colors.blueGrey)),
+              // Formats present in the current report set (newest first), so
+              // the dropdown only offers formats that actually exist.
+              final formats = <String>{};
+              for (final doc in docs) {
+                final data =
+                    doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+                final format = (data['reportTemplate'] ?? '').toString().trim();
+                if (format.isNotEmpty) formats.add(format);
+              }
+              final formatOptions = formats.toList()..sort();
+              final String activeFormat =
+                  formatOptions.contains(_reportFormat) ||
+                          _reportFormat == 'All Formats'
+                      ? _reportFormat
+                      : 'All Formats';
+
+              final years = _reportYearsFrom(docs);
+              final filtered = _filterSupportReports(docs, activeFormat);
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildReportFilterBar(narrow, formatOptions, activeFormat),
+                  const SizedBox(height: 14),
+                  Expanded(
+                    child: filtered.isEmpty
+                        ? EnterpriseRegistryEmptyState(
+                            title: docs.isEmpty
+                                ? "No completed reports available yet."
+                                : _reportSearch.isNotEmpty
+                                    ? "No reports found matching '$_reportSearch'"
+                                    : "No reports match the current filters.",
+                            subtitle:
+                                "Try another year tab, or clear the search and filters.",
+                            actions: [
+                              if (_reportSearch.isNotEmpty)
+                                OutlinedButton.icon(
+                                  onPressed: () {
+                                    _reportSearchController.clear();
+                                    setState(() => _reportSearch = '');
+                                  },
+                                  icon: const Icon(Icons.clear, size: 16),
+                                  label: const Text("Clear Search"),
+                                ),
+                              if (_reportYear != allSupportYears)
+                                OutlinedButton.icon(
+                                  onPressed: () => setState(
+                                      () => _reportYear = allSupportYears),
+                                  icon: const Icon(Icons.calendar_view_month,
+                                      size: 16),
+                                  label: const Text("View All Years"),
+                                ),
+                              if (_reportFormat != 'All Formats' ||
+                                  _reportStatus != 'All Statuses')
+                                OutlinedButton.icon(
+                                  onPressed: () => setState(() {
+                                    _reportFormat = 'All Formats';
+                                    _reportStatus = 'All Statuses';
+                                  }),
+                                  icon:
+                                      const Icon(Icons.filter_alt_off, size: 16),
+                                  label: const Text("Clear Filters"),
+                                ),
                             ],
+                          )
+                        : ListView.separated(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            itemCount: filtered.length,
+                            separatorBuilder: (context, index) =>
+                                const SizedBox(height: 12),
+                            itemBuilder: (context, index) =>
+                                _buildReportCard(filtered[index]),
                           ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
+                  ),
+                  const Divider(),
+                  _buildReportFooter(narrow, filtered, years),
+                  // Year tabs match the Enterprise Registry's Ethiopian years.
+                  SupportYearTabBar(
+                    years: years,
+                    selectedYear: _reportYear,
+                    showYearCount: false,
+                    onYearSelected: (year) =>
+                        setState(() => _reportYear = year),
+                    onAddYear: () => _addReportYear(years),
+                    onYearEdit: (year) => _editReportYear(year, years),
+                    onYearDelete: _deleteReportYear,
+                  ),
+                ],
               );
             },
           ),
@@ -1313,10 +2950,608 @@ Widget _buildSupportReportsView() {
   );
 }
 
+Widget _buildReportFilterBar(bool narrow, List<String> formats,
+    String activeFormat) {
+  final statusOptions = <String>['All Statuses', ..._reportReviewStatuses];
+  return Wrap(
+    spacing: 12,
+    runSpacing: 12,
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      SizedBox(
+        width: narrow ? double.infinity : 330,
+        child: TextField(
+          controller: _reportSearchController,
+          decoration: InputDecoration(
+            hintText: "Search title, enterprise, or expert...",
+            hintMaxLines: 1,
+            prefixIcon: const Icon(Icons.search, size: 20),
+            contentPadding: const EdgeInsets.symmetric(vertical: 0),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+            suffixIcon: _reportSearch.isNotEmpty
+                ? IconButton(
+                    icon: const Icon(Icons.clear),
+                    onPressed: () {
+                      _reportSearchController.clear();
+                      setState(() => _reportSearch = '');
+                    })
+                : null,
+          ),
+          onChanged: (value) =>
+              setState(() => _reportSearch = value.toLowerCase()),
+        ),
+      ),
+      SizedBox(
+        width: narrow ? double.infinity : 220,
+        child: DropdownButtonFormField<String>(
+          initialValue: activeFormat,
+          isExpanded: true,
+          decoration: InputDecoration(
+            labelText: "Report Format",
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+          items: [
+            DropdownMenuItem(
+                value: 'All Formats', child: const Text("All Formats")),
+            for (final format in formats)
+              DropdownMenuItem(
+                value: format,
+                child: Text(format, overflow: TextOverflow.ellipsis),
+              ),
+          ],
+          onChanged: (v) => setState(() => _reportFormat = v ?? 'All Formats'),
+        ),
+      ),
+      SizedBox(
+        width: narrow ? double.infinity : 190,
+        child: DropdownButtonFormField<String>(
+          initialValue: _reportStatus,
+          isExpanded: true,
+          decoration: InputDecoration(
+            labelText: "Status",
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+          items: [
+            for (final status in statusOptions)
+              DropdownMenuItem(value: status, child: Text(status)),
+          ],
+          onChanged: (v) =>
+              setState(() => _reportStatus = v ?? 'All Statuses'),
+        ),
+      ),
+    ],
+  );
+}
+
+Widget _buildReportCard(DocumentSnapshot doc) {
+  final data = doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+  final status = _reportReviewStatusOf(data);
+  final format = (data['reportTemplate'] ?? '').toString().trim();
+  final title = (data['title'] ?? '').toString().trim();
+  final enterprise =
+      (data['targetEnterprise'] ?? data['enterpriseName'] ?? '')
+          .toString()
+          .trim();
+  final year = gicReportSupportYear(data);
+  final summary = _reportSummaryPreview(data);
+  final bool hasSummary = !_reportTextIsPlaceholder(summary);
+
+  return HoverCard(
+    padding: EdgeInsets.zero,
+    radius: 12,
+    child: InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => _showReportDetails(doc),
+      child: Padding(
+        padding: const EdgeInsets.all(15),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                IconBubble(
+                    icon: Icons.description,
+                    color: AppPalette.primary,
+                    size: 42),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        enterprise.isEmpty ? "Unknown Enterprise" : enterprise,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.bold, fontSize: 16),
+                      ),
+                      if (title.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFF475569)),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Icon(Icons.chevron_right_rounded,
+                    size: 20, color: Colors.blueGrey.shade300),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              hasSummary ? summary : "No summary notes provided.",
+              maxLines: hasSummary ? 2 : 1,
+              overflow: TextOverflow.ellipsis,
+              style: hasSummary
+                  ? TextStyle(color: Colors.grey[800], height: 1.4)
+                  : const TextStyle(
+                      color: Color(0xFF94A3B8),
+                      fontStyle: FontStyle.italic,
+                      fontSize: 12.5,
+                      height: 1.4),
+            ),
+            const Divider(height: 20),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (format.isNotEmpty) _reportFormatChip(format),
+                _reportStatusBadge(status),
+                _reportMeta(Icons.person_outline, _reportExpertLabel(data)),
+                _reportMeta(Icons.calendar_today, _reportDateLabel(data)),
+                if (year.isNotEmpty)
+                  _reportMeta(Icons.event_available_outlined, "$year ዓ.ም"),
+                _reportMeta(Icons.visibility_outlined, "View details"),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+/// Muted format label shown with the report metadata (and on the details
+/// dialog) so the template stays readable next to author, dates and status.
+Widget _reportFormatChip(String format) {
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+    decoration: BoxDecoration(
+      color: const Color(0xFF0D47A1).withValues(alpha: 0.06),
+      borderRadius: BorderRadius.circular(20),
+      border: Border.all(color: const Color(0xFF0D47A1).withValues(alpha: 0.25)),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(Icons.assignment_outlined,
+            size: 12, color: Color(0xFF0D47A1)),
+        const SizedBox(width: 5),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 220),
+          child: Text(
+            format,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFF0D47A1)),
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+/// True when a report field is blank or filled with placeholder wording, so the
+/// card can show a muted "No summary notes provided." instead of noise.
+bool _reportTextIsPlaceholder(String value) {
+  final text = value.trim().toLowerCase();
+  if (text.isEmpty) return true;
+  const placeholders = {
+    'n/a',
+    'na',
+    'none',
+    '-',
+    '--',
+    'nil',
+    'null',
+    'no notes',
+    'no summary',
+    'no summary notes',
+    'not provided',
+    'no details',
+    'no details provided',
+    'pending',
+  };
+  return placeholders.contains(text);
+}
+
+Widget _reportMeta(IconData icon, String label) {
+  return Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Icon(icon, size: 14, color: Colors.blueGrey),
+      const SizedBox(width: 5),
+      Text(label,
+          style: const TextStyle(fontSize: 12, color: Colors.blueGrey)),
+    ],
+  );
+}
+
+Widget _buildReportFooter(bool narrow, List<DocumentSnapshot> filtered,
+    List<String> years) {
+  final String totalLabel = "Total Reports: ${filtered.length}";
+  final Widget yearsChip = Container(
+    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+    decoration: BoxDecoration(
+      color: const Color(0xFFF1F5F9),
+      borderRadius: BorderRadius.circular(20),
+      border: Border.all(color: const Color(0xFFE2E8F0)),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(Icons.grid_on_rounded, size: 13, color: Color(0xFF64748B)),
+        const SizedBox(width: 5),
+        Text(
+          '${years.length} ${years.length == 1 ? 'Year' : 'Years'}',
+          style: const TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: Color(0xFF64748B)),
+        ),
+      ],
+    ),
+  );
+  final Widget exportButton = TextButton.icon(
+    onPressed:
+        filtered.isEmpty ? null : () => _exportSupportReports(filtered),
+    icon: const Icon(Icons.file_download),
+    label: Text(_reportYear == allSupportYears
+        ? "Export Report"
+        : "Export $_reportYear Report"),
+  );
+  return Padding(
+    padding: const EdgeInsets.only(top: 10),
+    child: narrow
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(totalLabel,
+                  style: const TextStyle(
+                      fontWeight: FontWeight.bold, color: Colors.blueGrey)),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  yearsChip,
+                  const Spacer(),
+                  Flexible(child: exportButton),
+                ],
+              ),
+            ],
+          )
+        : Row(
+            children: [
+              Expanded(
+                child: Text(totalLabel,
+                    style: const TextStyle(
+                        fontWeight: FontWeight.bold, color: Colors.blueGrey)),
+              ),
+              yearsChip,
+              const SizedBox(width: 10),
+              exportButton,
+            ],
+          ),
+  );
+}
+
+/// All year tabs for the report set: the current Ethiopian year, the years
+/// added on this screen, and every year derived from a report's recorded year /
+/// submission date. Hidden years are removed.
+List<String> _reportYearsFrom(Iterable<DocumentSnapshot> docs) {
+  final years = <String>{
+    gicCurrentSupportYear().toString(),
+    ..._reportCustomYears,
+  };
+  for (final doc in docs) {
+    final data =
+        doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+    final year = gicReportSupportYear(data);
+    if (year.isNotEmpty) years.add(year);
+  }
+  years.removeAll(_reportDeletedYears);
+  final list = years.toList()..sort((a, b) => b.compareTo(a));
+  return list;
+}
+
+List<DocumentSnapshot> _filterSupportReports(
+    List<DocumentSnapshot> docs, String activeFormat) {
+  return docs.where((doc) {
+    final data =
+        doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+    if (_reportYear != allSupportYears &&
+        gicReportSupportYear(data) != _reportYear) {
+      return false;
+    }
+    final format = (data['reportTemplate'] ?? '').toString().trim();
+    if (activeFormat != 'All Formats' && format != activeFormat) return false;
+    if (_reportStatus != 'All Statuses' &&
+        _reportReviewStatusOf(data) != _reportStatus) {
+      return false;
+    }
+    if (_reportSearch.isNotEmpty) {
+      final haystack = [
+        data['title'],
+        data['targetEnterprise'],
+        data['enterpriseName'],
+        data['reportTemplate'],
+        data['submittedBy'],
+        data['expertName'],
+        data['expertEmail'],
+        data['submittedByEmail'],
+        data['finalReport'],
+        data['verifiedBy'],
+      ].map((e) => (e ?? '').toString().toLowerCase()).join(' ');
+      if (!haystack.contains(_reportSearch)) return false;
+    }
+    return true;
+  }).toList();
+}
+
+Future<void> _setReportReviewStatus(
+    DocumentSnapshot doc, String status) async {
+  try {
+    await doc.reference.update({
+      'reviewStatus': status,
+      'reviewedBy': FirebaseAuth.instance.currentUser?.email ?? 'Dean',
+      'reviewedAt': FieldValue.serverTimestamp(),
+    });
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+          content: Text("Report marked as $status."),
+          behavior: SnackBarBehavior.floating),
+    );
+  } catch (e) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+          content: Text("Could not update the report status: $e"),
+          behavior: SnackBarBehavior.floating),
+    );
+  }
+}
+
+Future<void> _exportSupportReports(List<DocumentSnapshot> docs) async {
+  var excel = ex.Excel.createExcel();
+  ex.Sheet sheetObject = excel['Field_Support_Reports'];
+  excel.delete('Sheet1');
+
+  sheetObject.appendRow([
+    ex.TextCellValue("Enterprise"),
+    ex.TextCellValue("Report Format"),
+    ex.TextCellValue("Expert"),
+    ex.TextCellValue("Submitted By"),
+    ex.TextCellValue("Submission Date"),
+    ex.TextCellValue("Ethiopian Year"),
+    ex.TextCellValue("Review Status"),
+    ex.TextCellValue("Verified By"),
+    ex.TextCellValue("Location"),
+    ex.TextCellValue("Report Notes"),
+  ]);
+
+  for (final doc in docs) {
+    final data =
+        doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+    sheetObject.appendRow([
+      ex.TextCellValue((data['targetEnterprise'] ?? "").toString()),
+      ex.TextCellValue((data['reportTemplate'] ?? "").toString()),
+      ex.TextCellValue((data['expertName'] ?? "").toString()),
+      ex.TextCellValue((data['submittedBy'] ?? "").toString()),
+      ex.TextCellValue(_reportDateLabel(data)),
+      ex.TextCellValue(gicReportSupportYear(data)),
+      ex.TextCellValue(_reportReviewStatusOf(data)),
+      ex.TextCellValue((data['verifiedBy'] ?? "").toString()),
+      ex.TextCellValue(_reportLocation(data)),
+      ex.TextCellValue(_reportNotesText(data)),
+    ]);
+  }
+
+  final fileBytes = excel.save();
+  if (fileBytes != null) {
+    await FileSaver.instance.saveFile(
+      name: _reportYear == allSupportYears
+          ? "GIC_Field_Support_Reports"
+          : "GIC_Field_Support_Reports_$_reportYear",
+      bytes: Uint8List.fromList(fileBytes),
+      ext: "xlsx",
+      mimeType: MimeType.microsoftExcel,
+    );
+  }
+}
+
+Future<void> _showReportDetails(DocumentSnapshot doc) async {
+  final data = doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
+  String currentStatus = _reportReviewStatusOf(data);
+  final String enterprise =
+      (data['targetEnterprise'] ?? "Unknown Enterprise").toString();
+  final String format = (data['reportTemplate'] ?? "").toString().trim();
+  final String verifiedBy = (data['verifiedBy'] ?? "").toString().trim();
+  final String year = gicReportSupportYear(data);
+  final String notes = _reportNotesText(data);
+
+  await showDialog(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext, setDialogState) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        titlePadding: const EdgeInsets.fromLTRB(22, 20, 16, 0),
+        title: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            IconBubble(
+                icon: Icons.description,
+                color: AppPalette.primary,
+                size: 40),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    enterprise,
+                    style: const TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                  if (format.isNotEmpty)
+                    Text(
+                      "Format: $format",
+                      style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF0D47A1)),
+                    ),
+                ],
+              ),
+            ),
+            _reportStatusBadge(currentStatus),
+          ],
+        ),
+        content: SizedBox(
+          width: AppPalette.dialogWidth(context, max: 620),
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _reportDetailRow("Enterprise", enterprise),
+                _reportDetailRow(
+                    "Owning Department",
+                    (data['department'] ?? 'N/A')
+                        .toString()
+                        .trim()
+                        .isEmpty
+                        ? 'N/A'
+                        : data['department'].toString()),
+                _reportDetailRow(
+                    "Sector",
+                    (data['sector'] ?? 'N/A')
+                        .toString()
+                        .trim()
+                        .isEmpty
+                        ? 'N/A'
+                        : data['sector'].toString()),
+                _reportDetailRow(
+                    "Woreda",
+                    (data['woreda'] ?? 'N/A')
+                        .toString()
+                        .trim()
+                        .isEmpty
+                        ? 'N/A'
+                        : data['woreda'].toString()),
+                _reportDetailRow("Location", _reportLocation(data)),
+                const Divider(),
+                _reportDetailRow("Submitted By",
+                    (data['submittedBy'] ?? 'Unknown').toString()),
+                if ((data['expertName'] ?? '').toString().trim().isNotEmpty)
+                  _reportDetailRow("Expert", data['expertName'].toString()),
+                _reportDetailRow("Submission Date", _reportDateLabel(data)),
+                _reportDetailRow(
+                    "Ethiopian Year", year.isEmpty ? 'N/A' : '$year ዓ.ም'),
+                _reportDetailRow("Visit Period", _reportVisitPeriod(data)),
+                _reportDetailRow(
+                    "Verified By", verifiedBy.isEmpty ? 'Not recorded' : verifiedBy),
+                const Divider(),
+                const Text("Report Notes",
+                    style:
+                        TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                const SizedBox(height: 6),
+                if (!_deanTemplateSectionsEmpty(data))
+                  ..._deanTemplateSections(data)
+                else
+                  Text(
+                    notes.isEmpty ? 'No details provided.' : notes,
+                    style: const TextStyle(fontSize: 13, height: 1.5),
+                  ),
+                const Divider(),
+                const Text("Review Status",
+                    style:
+                        TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final status in _reportReviewStatuses)
+                      ChoiceChip(
+                        selected: currentStatus == status,
+                        label: Text(status,
+                            style: const TextStyle(fontSize: 12)),
+                        onSelected: (_) async {
+                          await _setReportReviewStatus(doc, status);
+                          if (dialogContext.mounted) {
+                            setDialogState(() => currentStatus = status);
+                          }
+                        },
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text("Close"),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+Widget _reportDetailRow(String label, String value) {
+  return Padding(
+    padding: const EdgeInsets.symmetric(vertical: 6),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 140,
+          child: Text(label,
+              style: const TextStyle(color: Colors.blueGrey, fontSize: 13)),
+        ),
+        Expanded(
+          child: Text(
+            value,
+            textAlign: TextAlign.right,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
 // ==================== EXPERT VISIT PLAN REVIEW (DEAN APPROVAL WORKFLOW) ====================
 Widget _buildPlanReviewView() {
+  final bool narrow = MediaQuery.sizeOf(context).width < 700;
   return Container(
-    margin: const EdgeInsets.all(30),
+    margin: EdgeInsets.all(narrow ? 12 : 30),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1993,17 +4228,18 @@ Widget _buildOverview() {
           final entDocs = entSnapshot.data?.docs ?? [];
           final planDocs = planSnapshot.data?.docs ?? [];
 
+          final bool narrow = MediaQuery.sizeOf(context).width < 700;
           return SingleChildScrollView(
-            padding: const EdgeInsets.all(30),
+            padding: EdgeInsets.all(narrow ? 12 : 30),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text("System Overview", 
-                  style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
+                Text("System Overview",
+                  style: TextStyle(fontSize: narrow ? 22 : 26, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 25),
 
                 // SECTION 1: THE TOP CARDS
-                _buildSummaryRow(entDocs, planDocs),
+                _buildSummaryRow(entDocs, planDocs, narrow),
 
                 const SizedBox(height: 30),
 
@@ -2023,7 +4259,7 @@ Widget _buildOverview() {
   );
 }  
 
-Widget _buildSummaryRow(List<QueryDocumentSnapshot> entDocs, List<QueryDocumentSnapshot> planDocs) {
+Widget _buildSummaryRow(List<QueryDocumentSnapshot> entDocs, List<QueryDocumentSnapshot> planDocs, [bool narrow = false]) {
   int totalEnts = entDocs.length;
   int completed = planDocs.where((d) => docStr(d, 'status') == 'Completed').length;
   int activeStaff = planDocs
@@ -2032,33 +4268,52 @@ Widget _buildSummaryRow(List<QueryDocumentSnapshot> entDocs, List<QueryDocumentS
       .toSet()
       .length;
 
+  final cards = [
+    _kpiCard("Total Enterprises", totalEnts.toString(), Icons.business, Colors.blue),
+    _kpiCard("Tech Transfers", completed.toString(), Icons.bolt, Colors.orange),
+    _kpiCard("Active Staff", activeStaff.toString(), Icons.person_pin_circle, Colors.green),
+  ];
+
+  if (narrow) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (int i = 0; i < cards.length; i++) ...[
+          cards[i],
+          if (i < cards.length - 1) const SizedBox(height: 12),
+        ],
+      ],
+    );
+  }
   return Row(
     children: [
-      _kpiCard("Total Enterprises", totalEnts.toString(), Icons.business, Colors.blue),
+      Expanded(child: cards[0]),
       const SizedBox(width: 20),
-      _kpiCard("Tech Transfers", completed.toString(), Icons.bolt, Colors.orange),
+      Expanded(child: cards[1]),
       const SizedBox(width: 20),
-      _kpiCard("Active Staff", activeStaff.toString(), Icons.person_pin_circle, Colors.green),
+      Expanded(child: cards[2]),
     ],
   );
 }
 Widget _buildDetailedAnalytics(List<QueryDocumentSnapshot> entDocs, List<QueryDocumentSnapshot> planDocs) {
-  return LayoutBuilder(
-    builder: (context, constraints) {
-      return Column(
-        children: [
-          Row(
-            children: [
-              // Chart 1: Woreda Distribution
-              Expanded(child: _chartContainer("Enterprises by Woreda", _buildWoredaBarChart(entDocs))),
-              const SizedBox(width: 20),
-              // Chart 2: Sector Breakdown
-              Expanded(child: _chartContainer("Industry Sectors", _buildSectorPieChart(entDocs))),
-            ],
-          ),
-        ],
-      );
-    }
+  final bool narrow = MediaQuery.sizeOf(context).width < 700;
+  final woredaCard = _chartContainer("Enterprises by Woreda", _buildWoredaBarChart(entDocs));
+  final sectorCard = _chartContainer("Industry Sectors", _buildSectorPieChart(entDocs));
+  if (narrow) {
+    return Column(
+      children: [
+        woredaCard,
+        const SizedBox(height: 20),
+        sectorCard,
+      ],
+    );
+  }
+  return Row(
+    children: [
+      Expanded(child: woredaCard),
+      const SizedBox(width: 20),
+      Expanded(child: sectorCard),
+    ],
   );
 }
 
@@ -2113,15 +4368,27 @@ Widget _buildPlanStatusAnalytics(List<QueryDocumentSnapshot> entDocs, List<Query
       const Text("Plan Status & Department Analytics",
           style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: AppPalette.textPrimary)),
       const SizedBox(height: 15),
-      Row(
-        children: [
-          Expanded(
-              child: _chartContainer("Plan Statuses", _buildPlanStatusDonut(donutData))),
-          const SizedBox(width: 20),
-          Expanded(
-              child: _chartContainer("Enterprises by Department", _buildDepartmentBarChart(barData))),
-        ],
-      ),
+      Builder(builder: (context) {
+        final bool narrow = MediaQuery.sizeOf(context).width < 700;
+        final planCard = _chartContainer("Plan Statuses", _buildPlanStatusDonut(donutData));
+        final deptCard = _chartContainer("Enterprises by Department", _buildDepartmentBarChart(barData));
+        if (narrow) {
+          return Column(
+            children: [
+              planCard,
+              const SizedBox(height: 20),
+              deptCard,
+            ],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: planCard),
+            const SizedBox(width: 20),
+            Expanded(child: deptCard),
+          ],
+        );
+      }),
     ],
   );
 }
@@ -2136,7 +4403,7 @@ Widget _buildPlanStatusDonut(List<ChartData> data) {
     'Rejected': Color(0xFFDC2626),
   };
   return SfCircularChart(
-    legend: const Legend(isVisible: true, position: LegendPosition.bottom),
+    legend: const Legend(isVisible: true, position: LegendPosition.bottom, overflowMode: LegendItemOverflowMode.wrap),
     tooltipBehavior: TooltipBehavior(enable: true),
     series: <CircularSeries>[
       DoughnutSeries<ChartData, String>(
@@ -2185,7 +4452,12 @@ Widget _buildSectorPieChart(List<QueryDocumentSnapshot> docs) {
 
   // 3. The Chart
   return SfCircularChart( // <--- TRY CHANGING SfPieChart TO SfCircularChart
-    legend: const Legend(isVisible: true),
+    legend: const Legend(
+      isVisible: true,
+      position: LegendPosition.bottom,
+      overflowMode: LegendItemOverflowMode.wrap,
+      textStyle: TextStyle(fontSize: 11),
+    ),
     series: <CircularSeries>[ 
       PieSeries<ChartData, String>(
         dataSource: data,
@@ -2198,334 +4470,1578 @@ Widget _buildSectorPieChart(List<QueryDocumentSnapshot> docs) {
 }
 //staf managment 
 Widget _buildStaffManagement() {
-  return SingleChildScrollView( // Fixes the overflow
-    padding: const EdgeInsets.all(30),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Wrap(
-          spacing: 12,
-          runSpacing: 14,
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
+  final bool staffNarrow = MediaQuery.sizeOf(context).width < 700;
+  return Container(
+    margin: EdgeInsets.all(staffNarrow ? 12 : 30),
+    padding: EdgeInsets.all(staffNarrow ? 12 : 25),
+    decoration: BoxDecoration(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(15),
+      border: Border.all(color: AppPalette.border),
+      boxShadow: [
+        BoxShadow(
+          color: Colors.black.withValues(alpha: 0.05),
+          blurRadius: 10,
+          offset: const Offset(0, 5),
+        ),
+      ],
+    ),
+    child: StreamBuilder<QuerySnapshot>(
+      stream: _staffUsersStream,
+      builder: (context, userSnapshot) {
+        return StreamBuilder<QuerySnapshot>(
+          stream: _staffPlansStream,
+          builder: (context, planSnapshot) {
+            if (userSnapshot.hasError || planSnapshot.hasError) {
+              return Center(
+                child: Text(
+                  "Could not load staff data right now.",
+                  style: TextStyle(color: AppPalette.textMuted),
+                ),
+              );
+            }
+            if (!userSnapshot.hasData || !planSnapshot.hasData) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            final users = userSnapshot.data!.docs;
+            final plans = planSnapshot.data!.docs;
+            return SingleChildScrollView(
+              padding: const EdgeInsets.only(bottom: 24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildStaffHeader(),
+                  const SizedBox(height: 18),
+                  _buildStaffKpiRow(users, plans),
+                  const SizedBox(height: 26),
+                  _buildStaffSectionHeading(
+                    "Current Field Activities",
+                    "Live check-ins from staff on active enterprise visits",
+                    Icons.sensors_rounded,
+                  ),
+                  const SizedBox(height: 12),
+                  _buildLiveActivityCards(users, plans),
+                  const SizedBox(height: 26),
+                  _buildStaffSectionHeading(
+                    "Staff Directory",
+                    "${users.length} account${users.length == 1 ? '' : 's'} · search, filter and manage college staff",
+                    Icons.badge_outlined,
+                  ),
+                  const SizedBox(height: 12),
+                  _buildStaffFilterBar(users),
+                  const SizedBox(height: 14),
+                  _buildStaffDirectory(users, plans),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    ),
+  );
+}
+
+Widget _buildStaffHeader() {
+  final titles = Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Row(
+        children: [
+          const Icon(Icons.groups_2_rounded,
+              color: AppPalette.primary, size: 26),
+          const SizedBox(width: 10),
+          const Expanded(
+            child: Text(
+              "Staff & Field Operations",
+              style: TextStyle(
+                fontSize: 24,
+                fontWeight: FontWeight.w800,
+                color: AppPalette.textPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 4),
+      const Text(
+        "Manage college experts, departments, and live field check-ins",
+        style: TextStyle(fontSize: 13, color: AppPalette.textMuted),
+      ),
+    ],
+  );
+  final button = GradientButton(
+    label: "Add New Staff / User",
+    icon: Icons.person_add_alt_1_rounded,
+    width: 210,
+    height: 46,
+    fontSize: 13,
+    onPressed: () => _showAddStaffDialog(context),
+  );
+  return LayoutBuilder(
+    builder: (context, constraints) {
+      if (constraints.maxWidth < 640) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text("Staff & Field Operations", 
-              style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
-            GradientButton(
-              label: "Add New Staff / User",
-              icon: Icons.person_add_alt_1_rounded,
-              width: 210,
-              height: 46,
-              fontSize: 13,
-              onPressed: () => _showAddStaffDialog(context),
+            titles,
+            const SizedBox(height: 14),
+            Align(alignment: Alignment.centerRight, child: button),
+          ],
+        );
+      }
+      return Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(child: titles),
+          const SizedBox(width: 16),
+          button,
+        ],
+      );
+    },
+  );
+}
+
+Widget _buildStaffSectionHeading(String title, String subtitle, IconData icon) {
+  return Row(
+    children: [
+      Icon(icon, size: 18, color: AppPalette.primary),
+      const SizedBox(width: 8),
+      Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              title,
+              style: const TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: AppPalette.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              subtitle,
+              style: const TextStyle(
+                  fontSize: 12, color: AppPalette.textMuted),
             ),
           ],
         ),
-        const SizedBox(height: 25),
-        
-        const Text("Current Field Activities", style: TextStyle(fontSize: 18, color: Colors.blueGrey)),
-        const SizedBox(height: 10),
-        _buildLiveActivityList(),
-        
-        const SizedBox(height: 40),
-        
-        const Text("Staff Directory", style: TextStyle(fontSize: 18, color: Colors.blueGrey)),
-        const SizedBox(height: 10),
-        
-        // Use a Container with a fixed height or Wrap to prevent overflow
-        _buildStaffDirectory(), 
+      ),
+    ],
+  );
+}
+
+Widget _buildStaffKpiRow(
+    List<QueryDocumentSnapshot> users, List<QueryDocumentSnapshot> plans) {
+  final int activeInField =
+      plans.where((plan) => docStr(plan, 'status') == 'In Progress').length;
+
+  final Set<String> assignedIds = <String>{};
+  for (final user in users) {
+    for (final plan in _staffAssignedPlans(user, plans)) {
+      assignedIds.add(plan.id);
+    }
+  }
+
+  final departments = users
+      .map((user) =>
+          _staffDepartmentOf(user.data() as Map<String, dynamic>? ?? const {}))
+      .toSet()
+      .toList()
+    ..sort();
+
+  final cards = <Widget>[
+    _staffKpiCard("Total Staff", "${users.length}", "Directory accounts",
+        Icons.groups_rounded, AppPalette.primary),
+    _staffKpiCard(
+        "Active in Field",
+        "$activeInField",
+        activeInField == 0 ? "No live check-ins" : "Visits in progress",
+        Icons.person_pin_circle_rounded,
+        const Color(0xFF16A34A)),
+    _staffKpiCard("Total Assigned Tasks", "${assignedIds.length}",
+        "Across all staff", Icons.assignment_turned_in_rounded,
+        const Color(0xFF7C3AED)),
+    _staffKpiCard(
+        "Departments",
+        "${departments.length}",
+        departments.isEmpty
+            ? "No departments yet"
+            : departments.take(2).join(' · ') +
+                (departments.length > 2 ? ' …' : ''),
+        Icons.account_tree_rounded,
+        const Color(0xFFD97706)),
+  ];
+
+  return LayoutBuilder(
+    builder: (context, constraints) {
+      if (constraints.maxWidth < 640) {
+        return Column(
+          children: [
+            for (int i = 0; i < cards.length; i++) ...[
+              if (i > 0) const SizedBox(height: 12),
+              cards[i],
+            ],
+          ],
+        );
+      }
+      if (constraints.maxWidth < 980) {
+        return Column(
+          children: [
+            Row(children: [
+              Expanded(child: cards[0]),
+              const SizedBox(width: 12),
+              Expanded(child: cards[1]),
+            ]),
+            const SizedBox(height: 12),
+            Row(children: [
+              Expanded(child: cards[2]),
+              const SizedBox(width: 12),
+              Expanded(child: cards[3]),
+            ]),
+          ],
+        );
+      }
+      return Row(
+        children: [
+          Expanded(child: cards[0]),
+          const SizedBox(width: 12),
+          Expanded(child: cards[1]),
+          const SizedBox(width: 12),
+          Expanded(child: cards[2]),
+          const SizedBox(width: 12),
+          Expanded(child: cards[3]),
+        ],
+      );
+    },
+  );
+}
+
+Widget _staffKpiCard(String label, String value, String detail, IconData icon,
+    Color color) {
+  return Container(
+    padding: const EdgeInsets.all(14),
+    decoration: BoxDecoration(
+      color: color.withValues(alpha: 0.045),
+      borderRadius: BorderRadius.circular(14),
+      border: Border.all(color: color.withValues(alpha: 0.18)),
+    ),
+    child: Row(
+      children: [
+        Container(
+          width: 38,
+          height: 38,
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(11),
+          ),
+          child: Icon(icon, color: color, size: 20),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                value,
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w800,
+                  color: AppPalette.textPrimary,
+                  height: 1.05,
+                ),
+              ),
+              Text(
+                label,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: AppPalette.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                detail,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 10.5, color: AppPalette.textMuted),
+              ),
+            ],
+          ),
+        ),
       ],
     ),
   );
 }
 
-Widget _buildStaffDirectory() {
-  return StreamBuilder<QuerySnapshot>(
-    stream: FirebaseFirestore.instance
-        .collection('users')
-        // Legacy accounts store 'Expert'; new accounts use lowercase roles.
-        .where('role', whereIn: [
-          'expert', 'Expert', 'deptHead', 'Department Head', 'dean', 'Dean'
-        ])
-        .snapshots(),
-    builder: (context, snapshot) {
-      if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
+Widget _buildLiveActivityCards(
+    List<QueryDocumentSnapshot> users, List<QueryDocumentSnapshot> plans) {
+  final active =
+      plans.where((plan) => docStr(plan, 'status') == 'In Progress').toList();
 
-      // Bounds validation: guard against an empty user list so we never
-      // index past the end (RangeError) or render a blank ListView.
-      final users = snapshot.data!.docs;
-      if (users.isEmpty) {
-        return Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(vertical: 44),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: AppPalette.border),
-          ),
-          child: Column(
-            children: [
-              Icon(Icons.group_off_outlined, size: 56, color: Colors.grey.shade400),
-              const SizedBox(height: 12),
-              Text(
-                "No staff members found in this category",
-                style: TextStyle(color: Colors.grey.shade600, fontSize: 15),
-              ),
-            ],
-          ),
-        );
-      }
-
-      return ListView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        itemCount: users.length,
-        itemBuilder: (context, index) {
-          var userDoc = users[index];
-          // Null-safe map read: legacy user docs may lack fields entirely.
-          final user = userDoc.data() as Map<String, dynamic>?;
-          
-          String displayName = (user?['name'] ?? "Unknown Expert").toString();
-          String email = (user?['email'] ?? "No email provided").toString();
-          String dept = (user?['department'] ?? "General").toString();
-          final role = (user?['role'] ?? 'expert').toString();
-          final isDeptHead = role == 'deptHead' || role == 'Department Head';
-          final isDean = role == 'dean' || role == 'Dean';
-          final roleLabel = isDean ? 'Dean' : (isDeptHead ? 'Dept Head' : 'Expert');
-          return Container(
-            margin: const EdgeInsets.only(bottom: 12),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: AppPalette.border),
-              boxShadow: [
-                BoxShadow(color: Colors.black.withValues(alpha: 0.04), blurRadius: 12, offset: const Offset(0, 4)),
+  if (active.isEmpty) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 18),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppPalette.border),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.person_off_outlined,
+              color: AppPalette.textMuted, size: 30),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: const [
+                Text(
+                  "No experts currently checked in on field visits",
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: AppPalette.textSecondary,
+                  ),
+                ),
+                SizedBox(height: 2),
+                Text(
+                  "Active visits appear here as soon as a staff member starts a field plan.",
+                  style: TextStyle(
+                      fontSize: 12, color: AppPalette.textMuted),
+                ),
               ],
             ),
-            child: ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-              leading: CircleAvatar(
-                radius: 25,
-                backgroundColor: AppPalette.primary.withValues(alpha: 0.12),
-              child: Text(
-                // Null-safe initials: an empty name must not be indexed ([0]
-                // would throw RangeError), so fall back to '?' instead.
-                displayName.isNotEmpty ? displayName[0].toUpperCase() : '?',
-                style: TextStyle(color: AppPalette.primary, fontWeight: FontWeight.bold),
-              ),
-              ),
-              title: Text(displayName, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-              subtitle: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(email, style: TextStyle(color: Colors.grey.shade600)),
-                  const SizedBox(height: 6),
-                  // Role + Department Tags
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: [
-                      StatusChip(
-                        roleLabel,
-                        color: isDean
-                            ? const Color(0xFF7C3AED)
-                            : (isDeptHead ? const Color(0xFF0D9488) : AppPalette.primary),
-                      ),
-                      StatusChip(dept, color: AppPalette.primary),
-                    ],
-                  ),
-                ],
-              ),
-              trailing: Row(
-  mainAxisSize: MainAxisSize.min, // Keeps icons from taking full width
-  children: [
-    // 1. Your Workload Badge (making it dynamic is a great next step!)
-    _workloadBadge(3), 
-    
-    const SizedBox(width: 8), // Small gap
-    const VerticalDivider(width: 20, indent: 10, endIndent: 10), // Optional visual separator
-    
-    // 2. Edit Button
-    IconButton(
-      icon: const Icon(Icons.edit_outlined, color: Colors.blue, size: 20),
-      onPressed: () => _editStaff(userDoc), 
-      tooltip: 'Edit Expert',
-    ),
-    
-    // 3. Delete Button
-    IconButton(
-      icon: const Icon(Icons.delete_outline, color: Colors.redAccent, size: 20),
-      onPressed: () => _deleteStaff(userDoc.id, displayName), 
-      tooltip: 'Remove Expert',
-    ),
-  ],
-),
-              onTap: () {
-                // Future: Show expert's full history and GPS location
-              },
-            ),
-          );
-        },
-      );
-    },
-  );
-}
-
-// Helper for the "Active Task" badge
-Widget _workloadBadge(int count) {
-  return Column(
-    mainAxisAlignment: MainAxisAlignment.center,
-    children: [
-      Text(count.toString(), style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.blue)),
-      const Text("Tasks", style: TextStyle(fontSize: 10, color: Colors.grey)),
-    ],
-  );
-}
- Widget _buildRegionalDataView() {
-  return Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      TextButton.icon(
-        onPressed: () => setState(() => _activeSettingSubPage = "main"),
-        icon: const Icon(Icons.arrow_back_ios, size: 16),
-        label: const Text("Back to Settings"),
-      ),
-      const SizedBox(height: 20),
-      const Text("Manage Regional Woredas", 
-        style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: Color(0xFF1E293B))),
-      const Text("Add or remove Woredas for Gofa Industrial College operations.", 
-        style: TextStyle(color: Colors.grey, fontSize: 13)),
-      const SizedBox(height: 25),
-      
-      // Interface to add a new Woreda
-      Row(
-        children: [
-          Expanded(
-            child: TextField(
-              controller: _woredaController, // Connect the controller
-              decoration: const InputDecoration(
-                hintText: "Enter new Woreda name (e.g., Gofa Zuria)",
-                border: OutlineInputBorder(),
-                filled: true,
-                fillColor: Colors.white,
-              ),
-            ),
-          ),
-          const SizedBox(width: 12),
-          ElevatedButton.icon(
-            style: ElevatedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-              backgroundColor: const Color(0xFF0D47A1),
-              foregroundColor: Colors.white,
-            ),
-            onPressed: () async {
-              if (_woredaController.text.isNotEmpty) {
-                // SAVE TO FIRESTORE
-                await FirebaseFirestore.instance
-                    .collection('settings')
-                    .doc('regions')
-                    .collection('woredas')
-                    .add({
-                  'name': _woredaController.text.trim(),
-                  'createdAt': FieldValue.serverTimestamp(),
-                });
-                _woredaController.clear(); // Clear input after adding
-              }
-            },
-            icon: const Icon(Icons.add),
-            label: const Text("Add Woreda"),
           ),
         ],
       ),
-      const SizedBox(height: 30),
-      
-      // List of existing Woredas from Firestore
-      Expanded(
-        child: StreamBuilder<QuerySnapshot>(
-          stream: FirebaseFirestore.instance
-              .collection('settings')
-              .doc('regions')
-              .collection('woredas')
-              .orderBy('name') // Keep them alphabetical
-              .snapshots(),
-          builder: (context, snapshot) {
-            if (!snapshot.hasData) return const LinearProgressIndicator();
-            if (snapshot.data!.docs.isEmpty) {
-              return const Center(child: Text("No Woredas added yet."));
-            }
+    );
+  }
 
-            return ListView.builder(
-              itemCount: snapshot.data!.docs.length,
-              itemBuilder: (context, index) {
-                var doc = snapshot.data!.docs[index];
-                return Card(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  child: ListTile(
-                    leading: const Icon(Icons.location_on, color: Color(0xFF0D47A1)),
-                    title: Text((doc.data() as Map<String, dynamic>?)?['name']?.toString() ?? '—',
-                        style: const TextStyle(fontWeight: FontWeight.w500)),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.delete_outline, color: Colors.red),
-                      onPressed: () => doc.reference.delete(),
+  return LayoutBuilder(
+    builder: (context, constraints) {
+      // Keep the fixed card width on desktop, but never overflow a phone.
+      final cardWidth = constraints.maxWidth < 300
+          ? constraints.maxWidth
+          : 300.0;
+      return Wrap(
+        spacing: 14,
+        runSpacing: 14,
+        children: active
+            .take(8)
+            .map((plan) => _buildLiveActivityCard(plan, users,
+                width: cardWidth))
+            .toList(),
+      );
+    },
+  );
+}
+
+Widget _buildLiveActivityCard(
+    QueryDocumentSnapshot plan, List<QueryDocumentSnapshot> users,
+    {double width = 300}) {
+  final data = plan.data() as Map<String, dynamic>? ?? const {};
+  final staffDoc = _staffForPlan(users, plan);
+  final staffData = staffDoc?.data() as Map<String, dynamic>? ?? const {};
+  final name = staffDoc != null
+      ? _staffDisplayName(staffData)
+      : _staffDisplayName({
+          'name': docStr(plan, 'expertName'),
+          'email': docStr(plan, 'submittedBy'),
+        });
+  final department = staffDoc != null
+      ? _staffDepartmentOf(staffData)
+      : (docStr(plan, 'department').isEmpty
+          ? 'General'
+          : docStr(plan, 'department'));
+  final enterprise = _staffTitleCase(
+    _planEnterpriseName(data).isEmpty
+        ? docStr(plan, 'enterpriseName')
+        : _planEnterpriseName(data),
+  );
+  final checkIn = _staffCheckInLabel(data);
+  final duration = _staffDurationLabel(data);
+
+  return Container(
+    width: width,
+    padding: const EdgeInsets.all(15),
+    decoration: BoxDecoration(
+      color: const Color(0xFFF8FAFC),
+      borderRadius: BorderRadius.circular(14),
+      border: Border.all(color: const Color(0xFFBBF7D0)),
+      boxShadow: [
+        BoxShadow(
+          color: const Color(0xFF16A34A).withValues(alpha: 0.06),
+          blurRadius: 12,
+          offset: const Offset(0, 4),
+        ),
+      ],
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            _staffAvatar(name, radius: 20),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 14.5,
+                      color: AppPalette.textPrimary,
                     ),
                   ),
-                );
-              },
-            );
-          },
+                  const SizedBox(height: 3),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: StatusChip(department, color: AppPalette.primary),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            _liveStatusPill(),
+          ],
         ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            const Icon(Icons.storefront_outlined,
+                size: 15, color: AppPalette.textMuted),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                "Enterprise: ${enterprise.isEmpty ? 'Not recorded' : enterprise}",
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: AppPalette.textSecondary,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 5),
+        Row(
+          children: [
+            const Icon(Icons.schedule_rounded,
+                size: 14, color: AppPalette.textMuted),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                checkIn.isEmpty
+                    ? "Checked in: Not recorded"
+                    : "Checked in: $checkIn${duration.isEmpty ? '' : ' · $duration'}",
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 11.5, color: AppPalette.textMuted),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: Row(
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: const BoxDecoration(
+                      color: Color(0xFF16A34A),
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  const Flexible(
+                    child: Text(
+                      "Active in Gofa",
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF15803D),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            OutlinedButton.icon(
+              onPressed: () => setState(() => _currentIndex = 2),
+              icon: const Icon(Icons.map_outlined, size: 14),
+              label: const Text("Track on Map",
+                  style: TextStyle(fontSize: 11.5)),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: AppPalette.primary,
+                side: BorderSide(
+                    color: AppPalette.primary.withValues(alpha: 0.4)),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                minimumSize: const Size(0, 32),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(9)),
+              ),
+            ),
+          ],
+        ),
+      ],
+    ),
+  );
+}
+
+Widget _liveStatusPill() {
+  const green = Color(0xFF16A34A);
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+    decoration: BoxDecoration(
+      color: green.withValues(alpha: 0.10),
+      borderRadius: BorderRadius.circular(20),
+      border: Border.all(color: green.withValues(alpha: 0.4)),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(
+            color: green,
+            shape: BoxShape.circle,
+            boxShadow: [
+              BoxShadow(
+                color: green.withValues(alpha: 0.5),
+                blurRadius: 5,
+                spreadRadius: 1,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 5),
+        const Text(
+          "Live",
+          style: TextStyle(
+            color: green,
+            fontSize: 10,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 0.4,
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+Widget _staffAvatar(String name, {double radius = 22}) {
+  return CircleAvatar(
+    radius: radius,
+    backgroundColor: AppPalette.primary.withValues(alpha: 0.12),
+    child: Text(
+      _staffInitials(name),
+      style: TextStyle(
+        color: AppPalette.primary,
+        fontWeight: FontWeight.w800,
+        fontSize: radius * 0.62,
+      ),
+    ),
+  );
+}
+
+Widget _staffMetaItem(IconData icon, String text) {
+  return Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Icon(icon, size: 13, color: AppPalette.textMuted),
+      const SizedBox(width: 4),
+      Text(
+        text,
+        style: const TextStyle(fontSize: 11.5, color: AppPalette.textMuted),
       ),
     ],
   );
 }
 
-Widget _buildLiveActivityList() {
-  return StreamBuilder<QuerySnapshot>(
-    stream: FirebaseFirestore.instance.collection('expert_plans')
-        .where('status', isEqualTo: 'In Progress')
-        .limit(5).snapshots(),
-    builder: (context, snapshot) {
-      if (!snapshot.hasData) return const LinearProgressIndicator();
-      
-      return SizedBox(
-        height: 120,
-        child: ListView.builder(
-          scrollDirection: Axis.horizontal,
-          itemCount: snapshot.data!.docs.length,
-          itemBuilder: (context, index) {
-            var doc = snapshot.data!.docs[index];
-            return Container(
-              width: 250,
-              margin: const EdgeInsets.only(right: 15),
-              padding: const EdgeInsets.all(15),
-              decoration: BoxDecoration(
-                color: Colors.blue.shade50,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Colors.blue.shade100),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text((doc.data() as Map<String, dynamic>?)?['expertName'] ?? 'Expert',
-                      style: const TextStyle(fontWeight: FontWeight.bold)),
-                  Text("At: ${(doc.data() as Map<String, dynamic>?)?['targetEnterprise'] ?? 'Enterprise'}",
-                      style: const TextStyle(fontSize: 12)),
-                  const Spacer(),
-                  const Row(
-                    children: [
-                      Icon(Icons.location_on, size: 14, color: Colors.red),
-                      Text(" Active in Gofa", style: TextStyle(fontSize: 10, color: Colors.grey)),
-                    ],
-                  )
-                ],
-              ),
-            );
-          },
-        ),
+Widget _buildStaffFilterBar(List<QueryDocumentSnapshot> users) {
+  final departments = users
+      .map((user) =>
+          _staffDepartmentOf(user.data() as Map<String, dynamic>? ?? const {}))
+      .toSet()
+      .toList()
+    ..sort();
+
+  // Dense, evenly padded decoration shared by all three filter fields so the
+  // row keeps one compact height instead of overflowing.
+  InputDecoration filterDecoration({
+    String? label,
+    String? hint,
+    IconData? icon,
+    Widget? suffixIcon,
+  }) {
+    return appInputDecoration(
+      label: label,
+      hint: hint,
+      icon: icon,
+      suffixIcon: suffixIcon,
+    ).copyWith(
+      isDense: true,
+      contentPadding:
+          const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+    );
+  }
+
+  final searchField = TextField(
+    controller: _staffSearchController,
+    textAlignVertical: TextAlignVertical.center,
+    onChanged: (value) => setState(() => _staffSearch = value),
+    decoration: filterDecoration(
+      label: "Search staff",
+      hint: "Search by name, email, or department...",
+      icon: Icons.search_rounded,
+      suffixIcon: _staffSearch.isEmpty
+          ? null
+          : IconButton(
+              tooltip: "Clear search",
+              icon: const Icon(Icons.close_rounded, size: 18),
+              onPressed: () {
+                _staffSearchController.clear();
+                setState(() => _staffSearch = '');
+              },
+            ),
+    ),
+  );
+
+  final roleField = DropdownButtonFormField<String>(
+    initialValue: _staffRoleFilter,
+    isExpanded: true,
+    items: const ["All Roles", "Dean", "Dept Head", "Expert"]
+        .map((role) => DropdownMenuItem(
+              value: role,
+              child: Text(role,
+                  style: const TextStyle(fontSize: 13),
+                  overflow: TextOverflow.ellipsis),
+            ))
+        .toList(),
+    onChanged: (value) =>
+        setState(() => _staffRoleFilter = value ?? 'All Roles'),
+    decoration: filterDecoration(
+      label: "Role",
+      icon: Icons.admin_panel_settings_outlined,
+    ),
+  );
+
+  final selectedDept =
+      departments.contains(_staffDeptFilter) ? _staffDeptFilter : null;
+  final deptField = DropdownButtonFormField<String>(
+    initialValue: selectedDept ?? 'All Departments',
+    isExpanded: true,
+    items: ["All Departments", ...departments]
+        .map((dept) => DropdownMenuItem(
+              value: dept,
+              child: Text(dept,
+                  style: const TextStyle(fontSize: 13),
+                  overflow: TextOverflow.ellipsis),
+            ))
+        .toList(),
+    onChanged: (value) =>
+        setState(() => _staffDeptFilter = value ?? 'All Departments'),
+    decoration: filterDecoration(
+      label: "Department",
+      icon: Icons.account_tree_outlined,
+    ),
+  );
+
+  return LayoutBuilder(
+    builder: (context, constraints) {
+      if (constraints.maxWidth < 760) {
+        // Stack the fields on narrow screens: no nested Row means no chance of
+        // a tight vertical constraint or overflow band under the inputs.
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            searchField,
+            const SizedBox(height: 10),
+            roleField,
+            const SizedBox(height: 10),
+            deptField,
+          ],
+        );
+      }
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(flex: 3, child: searchField),
+          const SizedBox(width: 12),
+          Expanded(flex: 2, child: roleField),
+          const SizedBox(width: 12),
+          Expanded(flex: 2, child: deptField),
+        ],
       );
     },
   );
 }
+
+List<QueryDocumentSnapshot> _filteredStaff(
+    List<QueryDocumentSnapshot> users) {
+  final query = _staffSearch.trim().toLowerCase();
+  final departments = users
+      .map((user) =>
+          _staffDepartmentOf(user.data() as Map<String, dynamic>? ?? const {}))
+      .toSet();
+  final deptFilter =
+      departments.contains(_staffDeptFilter) ? _staffDeptFilter : 'All Departments';
+
+  final filtered = users.where((user) {
+    final data = user.data() as Map<String, dynamic>? ?? const {};
+    if (_staffRoleFilter != 'All Roles' &&
+        _staffRoleLabel(data) != _staffRoleFilter) {
+      return false;
+    }
+    if (deptFilter != 'All Departments' &&
+        _staffDepartmentOf(data) != deptFilter) {
+      return false;
+    }
+    if (query.isEmpty) return true;
+    final haystack = [
+      _staffDisplayName(data),
+      _staffEmailOf(data),
+      _staffDepartmentOf(data),
+      _staffRoleLabel(data),
+      _staffPhoneOf(data),
+    ].join(' ').toLowerCase();
+    return haystack.contains(query);
+  }).toList();
+
+  filtered.sort((a, b) => _staffDisplayName(
+              a.data() as Map<String, dynamic>? ?? const {})
+          .toLowerCase()
+          .compareTo(_staffDisplayName(
+              b.data() as Map<String, dynamic>? ?? const {})
+              .toLowerCase()));
+  return filtered;
+}
+
+Widget _buildStaffDirectory(
+    List<QueryDocumentSnapshot> users, List<QueryDocumentSnapshot> plans) {
+  if (users.isEmpty) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 44),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppPalette.border),
+      ),
+      child: Column(
+        children: [
+          Icon(Icons.group_off_outlined, size: 56, color: Colors.grey.shade400),
+          const SizedBox(height: 12),
+          Text(
+            "No staff members found in this category",
+            style: TextStyle(color: Colors.grey.shade600, fontSize: 15),
+          ),
+        ],
+      ),
+    );
+  }
+
+  final filtered = _filteredStaff(users);
+  if (filtered.isEmpty) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppPalette.border),
+      ),
+      child: Column(
+        children: [
+          Icon(Icons.search_off_rounded, size: 50, color: Colors.grey.shade400),
+          const SizedBox(height: 10),
+          Text(
+            "No staff match your search or filters",
+            style: TextStyle(
+                color: Colors.grey.shade700,
+                fontSize: 15,
+                fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            "Try a different name, role, or department.",
+            style: TextStyle(color: Colors.grey.shade500, fontSize: 12.5),
+          ),
+          const SizedBox(height: 10),
+          TextButton.icon(
+            onPressed: () {
+              _staffSearchController.clear();
+              setState(() {
+                _staffSearch = '';
+                _staffRoleFilter = 'All Roles';
+                _staffDeptFilter = 'All Departments';
+              });
+            },
+            icon: const Icon(Icons.filter_alt_off_outlined, size: 16),
+            label: const Text("Clear filters"),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // A plain Column keeps every card in the layout flow of the page's
+  // SingleChildScrollView, so the directory can never collapse to zero height
+  // or be clipped by the enclosing scroll view.
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      for (final user in filtered) _buildStaffCard(user, plans),
+      const SizedBox(height: 12),
+    ],
+  );
+}
+
+Widget _buildStaffCard(
+    QueryDocumentSnapshot user, List<QueryDocumentSnapshot> plans) {
+  final data = user.data() as Map<String, dynamic>? ?? const {};
+  final name = _staffDisplayName(data);
+  final role = _staffRoleLabel(data);
+  final dept = _staffDepartmentOf(data);
+  final email = _staffEmailOf(data);
+  final phone = _staffPhoneOf(data);
+  final lastActive = _staffLastActiveLabel(data);
+  final status = _staffStatusLabel(data);
+  final incomplete = !_staffHasRealName(data);
+  final assigned = _staffAssignedPlans(user, plans);
+  final roleColor = role == 'Dean'
+      ? const Color(0xFF7C3AED)
+      : role == 'Dept Head'
+          ? const Color(0xFF0D9488)
+          : AppPalette.primary;
+
+  final identity = Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      _staffAvatar(name, radius: 23),
+      const SizedBox(width: 14),
+      Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  name,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 16,
+                    color: AppPalette.textPrimary,
+                  ),
+                ),
+                if (incomplete)
+                  const StatusChip("Profile Incomplete",
+                      color: Color(0xFFD97706)),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              email.isEmpty ? "No email on record" : email,
+              style: const TextStyle(
+                  fontSize: 12.5, color: AppPalette.textMuted),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                StatusChip(role, color: roleColor),
+                StatusChip(dept, color: AppPalette.primary),
+                if (status.isNotEmpty)
+                  StatusChip(status, color: const Color(0xFF16A34A)),
+              ],
+            ),
+            if (phone.isNotEmpty || lastActive.isNotEmpty) ...[
+              const SizedBox(height: 7),
+              Wrap(
+                spacing: 14,
+                runSpacing: 4,
+                children: [
+                  if (phone.isNotEmpty)
+                    _staffMetaItem(Icons.phone_outlined, phone),
+                  if (lastActive.isNotEmpty)
+                    _staffMetaItem(
+                        Icons.schedule_rounded, "Last active: $lastActive"),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    ],
+  );
+
+  final actions = Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      _StaffTasksButton(
+        count: assigned.length,
+        onTap: () => _showStaffDetails(user, plans),
+      ),
+      const SizedBox(width: 4),
+      IconButton(
+        tooltip: "Edit staff member",
+        icon: Icon(Icons.edit_outlined,
+            size: 19, color: Colors.blue.shade600),
+        onPressed: () => _editStaff(user),
+      ),
+      IconButton(
+        tooltip: "Delete staff member",
+        icon: const Icon(Icons.delete_outline,
+            size: 19, color: Colors.redAccent),
+        onPressed: () => _deleteStaff(user.id, name),
+      ),
+    ],
+  );
+
+  return Container(
+    margin: const EdgeInsets.only(bottom: 12),
+    decoration: BoxDecoration(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(14),
+      border: Border.all(color: AppPalette.border),
+      boxShadow: [
+        BoxShadow(
+          color: Colors.black.withValues(alpha: 0.03),
+          blurRadius: 10,
+          offset: const Offset(0, 3),
+        ),
+      ],
+    ),
+    child: LayoutBuilder(
+      builder: (context, constraints) {
+        final narrow = constraints.maxWidth < 650;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(18, 14, 12, 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (narrow) ...[
+                identity,
+                const SizedBox(height: 8),
+                Align(alignment: Alignment.centerRight, child: actions),
+              ] else
+                Row(
+                  children: [
+                    Expanded(child: identity),
+                    const SizedBox(width: 10),
+                    actions,
+                  ],
+                ),
+            ],
+          ),
+        );
+      },
+    ),
+  );
+}
+
+void _showStaffDetails(
+    QueryDocumentSnapshot user, List<QueryDocumentSnapshot> plans) {
+  final data = user.data() as Map<String, dynamic>? ?? const {};
+  final name = _staffDisplayName(data);
+  final role = _staffRoleLabel(data);
+  final dept = _staffDepartmentOf(data);
+  final email = _staffEmailOf(data);
+  final phone = _staffPhoneOf(data);
+  final lastActive = _staffLastActiveLabel(data);
+  final status = _staffStatusLabel(data);
+  final incomplete = !_staffHasRealName(data);
+  final assigned = _staffAssignedPlans(user, plans);
+  final enterprises = <String>{};
+  for (final plan in assigned) {
+    final enterprise = _staffTitleCase(
+        _planEnterpriseName(plan.data() as Map<String, dynamic>? ?? const {}));
+    if (enterprise.isNotEmpty) enterprises.add(enterprise);
+  }
+  final completed = assigned
+      .where((plan) => docStr(plan, 'status') == 'Completed')
+      .length;
+
+  showDialog(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      titlePadding: const EdgeInsets.fromLTRB(22, 20, 16, 0),
+      title: Row(
+        children: [
+          _staffAvatar(name, radius: 24),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  name,
+                  style: const TextStyle(
+                      fontSize: 17, fontWeight: FontWeight.w800),
+                ),
+                Text(
+                  email.isEmpty ? "No email on record" : email,
+                  style: const TextStyle(
+                      fontSize: 12, color: AppPalette.textMuted),
+                ),
+              ],
+            ),
+          ),
+          if (incomplete)
+            const StatusChip("Profile Incomplete", color: Color(0xFFD97706)),
+        ],
+      ),
+      content: SizedBox(
+        width: AppPalette.dialogWidth(context, max: 660),
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  StatusChip(role,
+                      color: role == 'Dean'
+                          ? const Color(0xFF7C3AED)
+                          : role == 'Dept Head'
+                              ? const Color(0xFF0D9488)
+                              : AppPalette.primary),
+                  StatusChip(dept, color: AppPalette.primary),
+                  if (status.isNotEmpty)
+                    StatusChip(status, color: const Color(0xFF16A34A)),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                    horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppPalette.border),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                        child: _staffDetailStat("Assigned Tasks",
+                            "${assigned.length}", Icons.assignment_outlined)),
+                    Expanded(
+                        child: _staffDetailStat("Enterprises",
+                            "${enterprises.length}", Icons.storefront_outlined)),
+                    Expanded(
+                        child: _staffDetailStat(
+                            "Completed", "$completed", Icons.description_outlined)),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 18),
+              _staffModalHeading("Contact & Account"),
+              _reportDetailRow("Email",
+                  email.isEmpty ? "Not recorded" : email),
+              _reportDetailRow("Phone",
+                  phone.isEmpty ? "Not recorded" : phone),
+              _reportDetailRow("Role", role),
+              _reportDetailRow("Department", dept),
+              _reportDetailRow("Last active",
+                  lastActive.isEmpty ? "Not recorded" : lastActive),
+              const SizedBox(height: 16),
+              _staffModalHeading("Assigned Enterprises"),
+              const SizedBox(height: 6),
+              if (enterprises.isEmpty)
+                const Text(
+                  "No enterprises assigned yet.",
+                  style: TextStyle(
+                      fontSize: 12.5, color: AppPalette.textMuted),
+                )
+              else
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: enterprises
+                      .map((enterprise) => StatusChip(enterprise,
+                          color: AppPalette.primary))
+                      .toList(),
+                ),
+              const SizedBox(height: 16),
+              _staffModalHeading("Assigned Tasks & Visits"),
+              const SizedBox(height: 8),
+              if (assigned.isEmpty)
+                const Text(
+                  "No tasks assigned yet. Use “Assign Task” to schedule a field visit.",
+                  style: TextStyle(
+                      fontSize: 12.5, color: AppPalette.textMuted),
+                )
+              else
+                ...assigned.take(8).map(_staffTaskTile),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text("Close",
+              style: TextStyle(color: AppPalette.textMuted)),
+        ),
+        GradientButton(
+          label: "Assign Task",
+          icon: Icons.add_task_rounded,
+          width: 160,
+          height: 44,
+          fontSize: 13,
+          onPressed: () {
+            Navigator.pop(dialogContext);
+            _showAssignTaskDialog(user);
+          },
+        ),
+      ],
+    ),
+  );
+}
+
+Widget _staffDetailStat(String label, String value, IconData icon) {
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Row(
+        children: [
+          Icon(icon, size: 14, color: AppPalette.primary),
+          const SizedBox(width: 5),
+          Text(
+            value,
+            style: const TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w800,
+              color: AppPalette.textPrimary,
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 2),
+      Text(
+        label,
+        style: const TextStyle(fontSize: 11, color: AppPalette.textMuted),
+      ),
+    ],
+  );
+}
+
+Widget _staffModalHeading(String text) {
+  return Text(
+    text,
+    style: const TextStyle(
+      fontSize: 12,
+      fontWeight: FontWeight.w800,
+      letterSpacing: 0.4,
+      color: AppPalette.textSecondary,
+    ),
+  );
+}
+
+Widget _staffTaskTile(QueryDocumentSnapshot plan) {
+  final data = plan.data() as Map<String, dynamic>? ?? const {};
+  final status = docStr(plan, 'status').isEmpty ? 'Pending' : docStr(plan, 'status');
+  final enterprise = _staffTitleCase(_planEnterpriseName(data));
+  final task = (data['tasks'] ?? data['description'] ?? '').toString().trim();
+  final window = _reportVisitPeriod(data);
+
+  return Container(
+    margin: const EdgeInsets.only(bottom: 8),
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      color: const Color(0xFFF8FAFC),
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: AppPalette.border),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                enterprise.isEmpty ? "Unnamed enterprise" : enterprise,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 13.5,
+                  color: AppPalette.textPrimary,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            _statusChip(status, AppPalette.statusColor(status)),
+          ],
+        ),
+        if (task.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          Text(
+            task,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+                fontSize: 12, color: AppPalette.textSecondary),
+          ),
+        ],
+        const SizedBox(height: 5),
+        Row(
+          children: [
+            const Icon(Icons.event_outlined,
+                size: 12, color: AppPalette.textMuted),
+            const SizedBox(width: 4),
+            Text(
+              window,
+              style: const TextStyle(
+                  fontSize: 11, color: AppPalette.textMuted),
+            ),
+          ],
+        ),
+      ],
+    ),
+  );
+}
+
+Widget _staffDateField(String label, DateTime? value, VoidCallback onTap) {
+  return InkWell(
+    onTap: onTap,
+    borderRadius: BorderRadius.circular(12),
+    child: InputDecorator(
+      decoration: appInputDecoration(
+          label: label, icon: Icons.event_outlined),
+      child: Text(
+        value == null ? "Select date" : DateFormat('dd MMM yyyy').format(value),
+        style: TextStyle(
+          fontSize: 13,
+          color:
+              value == null ? AppPalette.textMuted : AppPalette.textPrimary,
+        ),
+      ),
+    ),
+  );
+}
+
+Future<void> _showAssignTaskDialog(QueryDocumentSnapshot user) async {
+  final staff = user.data() as Map<String, dynamic>? ?? const {};
+  final staffName = _staffDisplayName(staff);
+  final staffEmail = _staffEmailOf(staff);
+  final staffDept = _staffDepartmentOf(staff);
+  final taskController = TextEditingController();
+  DateTime? startDate;
+  DateTime? endDate;
+  String? enterpriseId;
+  Map<String, dynamic>? selectedEnterprise;
+  bool saving = false;
+  bool loadingEnterprises = true;
+  List<QueryDocumentSnapshot> enterprises = <QueryDocumentSnapshot>[];
+
+  try {
+    final snapshot =
+        await FirebaseFirestore.instance.collection('enterprises').get();
+    enterprises = snapshot.docs.toList()
+      ..sort((a, b) => docStr(a, 'entName')
+          .toLowerCase()
+          .compareTo(docStr(b, 'entName').toLowerCase()));
+  } catch (_) {
+    // Leave the list empty; the dialog explains that enterprises are needed.
+  }
+  loadingEnterprises = false;
+  if (!mounted) {
+    taskController.dispose();
+    return;
+  }
+
+  await showDialog(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext, setDialogState) {
+        Future<void> pickDate({required bool isStart}) async {
+          final picked = await showDatePicker(
+            context: dialogContext,
+            initialDate: (isStart ? startDate : endDate) ?? DateTime.now(),
+            firstDate: DateTime(DateTime.now().year - 1),
+            lastDate: DateTime(DateTime.now().year + 3),
+          );
+          if (picked == null) return;
+          setDialogState(() {
+            if (isStart) {
+              startDate = picked;
+            } else {
+              endDate = picked;
+            }
+          });
+        }
+
+        return AlertDialog(
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20)),
+          titlePadding: const EdgeInsets.fromLTRB(22, 20, 16, 0),
+          title: Row(
+            children: [
+              _staffAvatar(staffName, radius: 22),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      "Assign Field Task",
+                      style: TextStyle(
+                          fontSize: 17, fontWeight: FontWeight.w800),
+                    ),
+                    Text(
+                      staffName,
+                      style: const TextStyle(
+                          fontSize: 12.5, color: AppPalette.textMuted),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: AppPalette.dialogWidth(context, max: 520),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (loadingEnterprises)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 20),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else if (enterprises.isEmpty)
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEF3C7),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Text(
+                        "No enterprises are available to assign. Add an enterprise to the registry first.",
+                        style: TextStyle(fontSize: 12.5),
+                      ),
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: enterpriseId,
+                      isExpanded: true,
+                      items: enterprises
+                          .map((enterprise) => DropdownMenuItem(
+                                value: enterprise.id,
+                                child: Text(
+                                  docStr(enterprise, 'entName').isEmpty
+                                      ? "Unnamed enterprise"
+                                      : docStr(enterprise, 'entName'),
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 13),
+                                ),
+                              ))
+                          .toList(),
+                      onChanged: (value) => setDialogState(() {
+                        enterpriseId = value;
+                        selectedEnterprise = null;
+                        for (final enterprise in enterprises) {
+                          if (enterprise.id == value) {
+                            selectedEnterprise =
+                                enterprise.data() as Map<String, dynamic>?;
+                            break;
+                          }
+                        }
+                      }),
+                      decoration: appInputDecoration(
+                        label: "Enterprise",
+                        icon: Icons.storefront_outlined,
+                      ),
+                    ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: taskController,
+                    maxLines: 3,
+                    decoration: appInputDecoration(
+                      label: "Task / objective",
+                      hint: "e.g. Train staff on inventory records",
+                      icon: Icons.task_alt_rounded,
+                      alignLabel: true,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _staffDateField(
+                          "Start date",
+                          startDate,
+                          () => pickDate(isStart: true),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: _staffDateField(
+                          "End date",
+                          endDate,
+                          () => pickDate(isStart: false),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (startDate != null &&
+                      endDate != null &&
+                      endDate!.isBefore(startDate!)) ...[
+                    const SizedBox(height: 8),
+                    const Text(
+                      "End date cannot be before the start date.",
+                      style: TextStyle(
+                          color: Color(0xFFDC2626), fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed:
+                  saving ? null : () => Navigator.pop(dialogContext),
+              child: const Text("Cancel",
+                  style: TextStyle(color: AppPalette.textMuted)),
+            ),
+            GradientButton(
+              label: saving ? "Assigning…" : "Assign Task",
+              icon: Icons.add_task_rounded,
+              width: 170,
+              height: 44,
+              fontSize: 13,
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final task = taskController.text.trim();
+                      if (enterpriseId == null || selectedEnterprise == null) {
+                        ScaffoldMessenger.of(dialogContext).showSnackBar(
+                          const SnackBar(
+                              content: Text(
+                                  "Please choose the enterprise for this task.")),
+                        );
+                        return;
+                      }
+                      if (task.isEmpty) {
+                        ScaffoldMessenger.of(dialogContext).showSnackBar(
+                          const SnackBar(
+                              content: Text(
+                                  "Describe the task the staff member should complete.")),
+                        );
+                        return;
+                      }
+                      if (startDate == null || endDate == null) {
+                        ScaffoldMessenger.of(dialogContext).showSnackBar(
+                          const SnackBar(
+                              content: Text(
+                                  "Please choose the visit start and end dates.")),
+                        );
+                        return;
+                      }
+                      if (endDate!.isBefore(startDate!)) {
+                        ScaffoldMessenger.of(dialogContext).showSnackBar(
+                          const SnackBar(
+                              content: Text(
+                                  "End date cannot be before the start date.")),
+                        );
+                        return;
+                      }
+                      setDialogState(() => saving = true);
+                      final enterprise = selectedEnterprise ?? const {};
+                      final enterpriseName =
+                          (enterprise['entName'] ?? '').toString().trim();
+                      final enterpriseDept =
+                          (enterprise['department'] ?? '').toString().trim();
+                      try {
+                        final deanEmail =
+                            FirebaseAuth.instance.currentUser?.email ??
+                                'Dean';
+                        await FirebaseFirestore.instance
+                            .collection('expert_plans')
+                            .add({
+                          'targetEnterprise':
+                              _staffTitleCase(enterpriseName),
+                          'enterpriseName': enterpriseName,
+                          'enterpriseId': enterpriseId,
+                          'location':
+                              (enterprise['woreda'] ?? '').toString().trim(),
+                          'description': task,
+                          'tasks': task,
+                          'department': enterpriseDept.isEmpty
+                              ? staffDept
+                              : enterpriseDept,
+                          'expertName': staffName,
+                          'expertEmail': staffEmail,
+                          'submittedBy':
+                              staffEmail.isEmpty ? deanEmail : staffEmail,
+                          'expertId': user.id,
+                          'startDate':
+                              DateFormat('yyyy-MM-dd').format(startDate!),
+                          'endDate':
+                              DateFormat('yyyy-MM-dd').format(endDate!),
+                          'status': 'Approved',
+                          'assignedBy': deanEmail,
+                          'assignmentSource': 'Dean — Staff Management',
+                          'timestamp': FieldValue.serverTimestamp(),
+                        });
+                        if (dialogContext.mounted) {
+                          Navigator.pop(dialogContext);
+                        }
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                              content:
+                                  Text("Task assigned to $staffName.")),
+                        );
+                      } catch (error) {
+                        if (!dialogContext.mounted) return;
+                        setDialogState(() => saving = false);
+                        ScaffoldMessenger.of(dialogContext).showSnackBar(
+                          SnackBar(
+                              content:
+                                  Text("Could not assign task: $error")),
+                        );
+                      }
+                    },
+            ),
+          ],
+        );
+      },
+    ),
+  );
+  taskController.dispose();
+}
+
+
 // Create a brand-new login account for a staff member (Expert, Dept Head or Dean)
 void _showAddStaffDialog(BuildContext context) {
   final nameController = TextEditingController();
@@ -2548,7 +6064,7 @@ void _showAddStaffDialog(BuildContext context) {
           ],
         ),
         content: SizedBox(
-          width: 440,
+          width: AppPalette.dialogWidth(context, max: 440),
           child: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -2975,8 +6491,9 @@ Widget _staffRow(String name, int active, int done) {
 
 // ==================== SCHEDULE OVERVIEW (read-only — Dean) ====================
 Widget _buildScheduleOverviewView() {
+  final bool narrow = MediaQuery.sizeOf(context).width < 700;
   return Container(
-    margin: const EdgeInsets.all(30),
+    margin: EdgeInsets.all(narrow ? 12 : 30),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -3150,8 +6667,9 @@ String _fmtSchedDate(Object? raw) {
 }
 
 Widget _buildSettingsView() {
+  final bool narrow = MediaQuery.sizeOf(context).width < 700;
   return SingleChildScrollView(
-    padding: const EdgeInsets.all(30),
+    padding: EdgeInsets.all(narrow ? 12 : 30),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -3331,8 +6849,9 @@ Widget _buildStatusBadge(String status, DocumentSnapshot doc) {
   }
 
 Widget _buildGISMapView() {
+  final bool narrow = MediaQuery.sizeOf(context).width < 700;
   return Container(
-    margin: const EdgeInsets.all(30),
+    margin: EdgeInsets.all(narrow ? 12 : 30),
     decoration: BoxDecoration(
       borderRadius: BorderRadius.circular(15),
       border: Border.all(color: Colors.blueGrey.shade100),
@@ -3429,4 +6948,74 @@ class ChartData {
   ChartData(this.category, this.value);
   final String category;
   final double value;
+}
+
+/// Small form that adds a sector/category tab to the active support year.
+class _SectorTabDialog extends StatefulWidget {
+  final String year;
+  final List<String> existingTabs;
+
+  const _SectorTabDialog({required this.year, required this.existingTabs});
+
+  @override
+  State<_SectorTabDialog> createState() => _SectorTabDialogState();
+}
+
+class _SectorTabDialogState extends State<_SectorTabDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  String? _validate(String? raw) {
+    final value = (raw ?? '').trim();
+    if (value.isEmpty) return 'Enter a category name';
+    if (value.length > 40) return 'Keep the category name under 40 characters';
+    final duplicate = widget.existingTabs
+        .any((tab) => tab.trim().toLowerCase() == value.toLowerCase());
+    if (duplicate) return '"$value" already has a tab for ${widget.year}';
+    return null;
+  }
+
+  void _submit() {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    Navigator.pop(context, _controller.text.trim());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      title: Text('Add Category for ${widget.year} ዓ.ም'),
+      content: Form(
+        key: _formKey,
+        autovalidateMode: AutovalidateMode.onUserInteraction,
+        child: TextFormField(
+          controller: _controller,
+          autofocus: true,
+          textCapitalization: TextCapitalization.words,
+          maxLength: 40,
+          decoration: const InputDecoration(
+            labelText: 'Category name',
+            hintText: 'e.g. Manufacturing, Services',
+            prefixIcon: Icon(Icons.category_outlined, size: 20),
+            counterText: '',
+          ),
+          validator: _validate,
+          onFieldSubmitted: (_) => _submit(),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel', style: TextStyle(color: Colors.blueGrey)),
+        ),
+        ElevatedButton(onPressed: _submit, child: const Text('Add Category')),
+      ],
+    );
+  }
 }
