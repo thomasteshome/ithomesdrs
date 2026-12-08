@@ -246,7 +246,7 @@ class SupportYearReportBanner extends StatelessWidget {
 
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topLeft,
@@ -266,12 +266,12 @@ class SupportYearReportBanner extends StatelessWidget {
             'ጎፋ ኢንዱስትሪያል ኮሌጅ',
             textAlign: TextAlign.center,
             style: gicAmharicStyle.copyWith(
-              fontSize: 19,
+              fontSize: 18,
               fontWeight: FontWeight.w800,
               color: const Color(0xFF0D47A1),
             ),
           ),
-          const SizedBox(height: 3),
+          const SizedBox(height: 2),
           Text(
             'ብፕሮግራም ድጋፍ የሚደረግላቸው ነባር ንግድና አገልግሎት ነባር ኢንተርፕራይዞች',
             textAlign: TextAlign.center,
@@ -281,9 +281,9 @@ class SupportYearReportBanner extends StatelessWidget {
               color: const Color(0xFF334155),
             ),
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
             decoration: BoxDecoration(
               color: Colors.white,
               borderRadius: BorderRadius.circular(8),
@@ -991,8 +991,8 @@ class SupportYearComparisonStrip extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       width: double.infinity,
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       decoration: BoxDecoration(
         color: const Color(0xFFF8FAFC),
         borderRadius: BorderRadius.circular(12),
@@ -1017,10 +1017,10 @@ class SupportYearComparisonStrip extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           Wrap(
-            spacing: 8,
-            runSpacing: 8,
+            spacing: 6,
+            runSpacing: 6,
             children: [
               _metric('Enterprises', enterprises, previousEnterprises,
                   Icons.business_rounded, const Color(0xFF2563EB)),
@@ -1048,7 +1048,7 @@ class SupportYearComparisonStrip extends StatelessWidget {
         ? const Color(0xFF64748B)
         : (up ? const Color(0xFF16A34A) : const Color(0xFFDC2626));
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.06),
         borderRadius: BorderRadius.circular(8),

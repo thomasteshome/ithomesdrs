@@ -10,6 +10,7 @@ import 'pdf_reports.dart';
 import 'notification_service.dart';
 import 'firestore_safe.dart';
 import 'change_password.dart';
+import 'location_audit.dart';
 import 'widgets/expert_sidebar.dart';
 import 'widgets/app_ui.dart';
 import 'widgets/notification_bell.dart';
@@ -455,6 +456,8 @@ class _ExpertDashboardState extends State<ExpertDashboard> {
     if (!_reportTemplates.contains(reportTemplate)) {
       reportTemplate = _reportTemplates.first;
     }
+    bool capturingLocation = false;
+    SubmissionLocation? submissionLocation;
 
     showDialog(
       context: context,
@@ -478,6 +481,21 @@ class _ExpertDashboardState extends State<ExpertDashboard> {
                     '${_fmtDate(data['startDate'])}  →  ${_fmtDate(data['endDate'])}',
                     style: const TextStyle(
                         color: AppPalette.textMuted, fontSize: 12),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      const Icon(Icons.my_location_rounded,
+                          size: 15, color: AppPalette.primary),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'Your GPS location is attached on submit to verify the visit.',
+                          style: const TextStyle(
+                              fontSize: 11, color: AppPalette.textMuted),
+                        ),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 18),
                   DropdownButtonFormField<String>(
@@ -547,43 +565,66 @@ class _ExpertDashboardState extends State<ExpertDashboard> {
                     style: TextStyle(color: AppPalette.textMuted)),
               ),
               GradientButton(
-                label: 'Submit Report',
-                icon: Icons.send_rounded,
+                label: capturingLocation ? 'Locating…' : 'Submit Report',
+                icon: capturingLocation
+                    ? Icons.gps_fixed_rounded
+                    : Icons.send_rounded,
                 width: 170,
                 height: 44,
                 fontSize: 13,
                 colors: AppPalette.successGradient,
-                onPressed: () async {
-                  if (finalReportCtrl.text.trim().isEmpty) {
-                    _snack('Please write a final report summary.', error: true);
-                    return;
-                  }
-                  try {
-                    await doc.reference.update({
-                      'reportTemplate': reportTemplate,
-                      'finalReport': finalReportCtrl.text.trim(),
-                      'tasksPerformed': tasksCtrl.text.trim(),
-                      'challenges': challengesCtrl.text.trim(),
-                      'solutionsProvided': solutionsCtrl.text.trim(),
-                      'verifiedBy': verifierCtrl.text.trim(),
-                      'status': 'Completed',
-                      'reportDate': FieldValue.serverTimestamp(),
-                    });
-                    await pushNotification(
-                      title: 'Support Report Submitted',
-                      message:
-                          'A support report for ${data['targetEnterprise'] ?? 'the enterprise'} has been submitted for review.',
-                      department:
-                          (data['department'] ?? _myDepartment).toString(),
-                      roles: const ['deptHead', 'dean'],
-                      type: 'report',
-                    );
-                    if (dialogContext.mounted) Navigator.pop(dialogContext);
-                    _snack('Support report submitted!');
-                  } catch (e) {
-                    _snack('Report failed: $e', error: true);
-                  }
-                },
+                onPressed: capturingLocation
+                    ? null
+                    : () async {
+                        if (finalReportCtrl.text.trim().isEmpty) {
+                          _snack('Please write a final report summary.',
+                              error: true);
+                          return;
+                        }
+                        setDialogState(() => capturingLocation = true);
+                        try {
+                          final enterprise = await lookupEnterpriseCoordinates(
+                              (data['targetEnterprise'] ?? '').toString());
+                          final location = submissionLocation ??=
+                              await captureSubmissionLocation(
+                            enterpriseLat: enterprise?.lat,
+                            enterpriseLng: enterprise?.lng,
+                          );
+                          await doc.reference.update({
+                            'reportTemplate': reportTemplate,
+                            'finalReport': finalReportCtrl.text.trim(),
+                            'tasksPerformed': tasksCtrl.text.trim(),
+                            'challenges': challengesCtrl.text.trim(),
+                            'solutionsProvided': solutionsCtrl.text.trim(),
+                            'verifiedBy': verifierCtrl.text.trim(),
+                            'status': 'Completed',
+                            'reportDate': FieldValue.serverTimestamp(),
+                            ...location.toFirestore(),
+                          });
+                          if (!mounted) return;
+                          await pushNotification(
+                            title: 'Support Report Submitted',
+                            message:
+                                'A support report for ${data['targetEnterprise'] ?? 'the enterprise'} has been submitted for review.',
+                            department:
+                                (data['department'] ?? _myDepartment).toString(),
+                            roles: const ['deptHead', 'dean'],
+                            type: 'report',
+                          );
+                          if (dialogContext.mounted) {
+                            Navigator.pop(dialogContext);
+                          }
+                          _snack(location.hasCoordinates
+                              ? 'Support report submitted (${location.status}).'
+                              : 'Support report submitted. Location could not be captured.');
+                        } catch (e) {
+                          _snack('Report failed: $e', error: true);
+                        } finally {
+                          if (dialogContext.mounted) {
+                            setDialogState(() => capturingLocation = false);
+                          }
+                        }
+                      },
               ),
             ],
           );

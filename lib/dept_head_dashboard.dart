@@ -17,6 +17,7 @@ import 'validators.dart';
 import 'pdf_reports.dart';
 import 'firestore_safe.dart';
 import 'change_password.dart';
+import 'location_audit.dart';
 import 'widgets/user_account_menu.dart';
 
 class _ChartData {
@@ -943,6 +944,8 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
           // Completed final report summary
           if (status == 'Completed') ...[
             const SizedBox(height: 12),
+            SubmissionLocationAudit(data: data),
+            const SizedBox(height: 12),
             if ((data['reportTemplate'] ?? '').toString().isNotEmpty) ...[
               Row(
                 children: [
@@ -1180,6 +1183,9 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
                     "Report Date",
                     _formatTimestamp(
                         data['reportDate'] ?? data['completedAt'])),
+                const SizedBox(height: 8),
+                SubmissionLocationAudit(data: data),
+                const SizedBox(height: 8),
                 if ((data['reportTemplate'] ?? '').toString().isNotEmpty)
                   _detailRow("Report Format",
                       (data['reportTemplate'] ?? '').toString()),

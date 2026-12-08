@@ -3,6 +3,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:intl/intl.dart';
 
+import 'location_audit.dart';
 import 'widgets/user_account_menu.dart';
 
 class TechSubmissionForm extends StatefulWidget {
@@ -39,6 +40,14 @@ class _TechSubmissionFormState extends State<TechSubmissionForm> {
       final userDoc = await FirebaseFirestore.instance.collection('users').doc(user!.uid).get();
       final department = userDoc.data()?['assignedCategory'] ?? 'General';
 
+      // Capture the visit location so reviewers can verify it was on-site.
+      final enterprise = await lookupEnterpriseCoordinates(
+          _enterpriseController.text.trim());
+      final location = await captureSubmissionLocation(
+        enterpriseLat: enterprise?.lat,
+        enterpriseLng: enterprise?.lng,
+      );
+
       await FirebaseFirestore.instance.collection('visits').add({
         'expertEmail': user.email,
         'expertUid': user.uid,
@@ -54,14 +63,18 @@ class _TechSubmissionFormState extends State<TechSubmissionForm> {
         'isTechnologyProject': true, // Flag to differentiate from basic support
         'visitDate': DateFormat('yyyy-MM-dd').format(DateTime.now()),
         'createdAt': FieldValue.serverTimestamp(),
+        ...location.toFirestore(),
       });
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Technology Report Submitted Successfully!")),
-        );
-        Navigator.pop(context);
-      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(location.hasCoordinates
+              ? "Technology Report Submitted Successfully (${location.status})!"
+              : "Technology Report Submitted Successfully! Location could not be captured."),
+        ),
+      );
+      Navigator.pop(context);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -118,7 +131,21 @@ class _TechSubmissionFormState extends State<TechSubmissionForm> {
                 maxLines: 4
               ),
 
-              const SizedBox(height: 40),
+              const SizedBox(height: 30),
+              Row(
+                children: [
+                  Icon(Icons.my_location_rounded,
+                      size: 16, color: primaryBlue),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Text(
+                      'Your GPS location is attached on submit to verify the visit.',
+                      style: TextStyle(fontSize: 12, color: Colors.black54),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 20),
               SizedBox(
                 width: double.infinity,
                 height: 55,

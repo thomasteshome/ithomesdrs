@@ -473,7 +473,8 @@ class _DeanDashboardState extends State<DeanDashboard> {
   // Each specific support year is browsed one enterprise category at a time
   // (Construction, Trade, plus any categories added on that year's tab bar).
   static const List<String> _defaultSectorTabs = ['Construction', 'Trade'];
-  static const int _registryPageSize = 20;
+  static const List<int> _registryPageSizeOptions = [10, 15, 25];
+  int _registryPageSize = 15;
   String _sectorTab = _defaultSectorTabs.first;
   int _registryPage = 0;
   final Map<String, Set<String>> _customSectorTabs = <String, Set<String>>{};
@@ -1997,286 +1998,352 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
   }
 
  Widget _buildEnterpriseDatabase() {
-  final bool narrow = MediaQuery.sizeOf(context).width < AppPalette.mobileBreakpoint;
-  final double gutter = AppPalette.pageGutter(context);
-  return Container(
-    margin: EdgeInsets.all(gutter),
-    padding: EdgeInsets.all(narrow ? 16 : 25),
-    decoration: BoxDecoration(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(15),
-      boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 10)],
-    ),
-    child: Column(
-      children: [
-        // --- HEADER & SEARCH BAR ---
-        Wrap(
-          spacing: 12,
-          runSpacing: 14,
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            Text("Enterprise Registry",
-                style: TextStyle(fontSize: narrow ? 19 : 22, fontWeight: FontWeight.bold)),
+    final bool narrow =
+        MediaQuery.sizeOf(context).width < AppPalette.mobileBreakpoint;
+    final double gutter = AppPalette.pageGutter(context);
+    return Container(
+      margin: EdgeInsets.all(gutter),
+      padding: EdgeInsets.all(narrow ? 14 : 20),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(15),
+        boxShadow: [
+          BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 10)
+        ],
+      ),
+      child: Column(
+        children: [
+          // --- HEADER & SEARCH BAR ---
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text("Enterprise Registry",
+                  style: TextStyle(
+                      fontSize: narrow ? 19 : 22, fontWeight: FontWeight.bold)),
 
-            SizedBox(
-              width: narrow ? double.infinity : 280,
-              child: TextField(
-                controller: _searchController,
-                decoration: InputDecoration(
-                  hintText: "Search by Name or LMIS...",
-                  prefixIcon: const Icon(Icons.search, size: 20),
-                  contentPadding: const EdgeInsets.symmetric(vertical: 0),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                  suffixIcon: _searchQuery.isNotEmpty
-                    ? IconButton(
-                        icon: const Icon(Icons.clear),
-                        onPressed: () {
-                          _searchController.clear();
-                          setState(() {
-                            _searchQuery = "";
-                            _registryPage = 0;
-                          });
-                        })
-                    : null,
-                ),
-                onChanged: (value) {
-                  setState(() {
-                    _searchQuery = value.toLowerCase();
-                    _registryPage = 0;
-                  });
-                },
-              ),
-            ),
-
-            // Optional department filter — the Dean sees every department.
-            SizedBox(
-              width: narrow ? double.infinity : 190,
-              child: DropdownButtonFormField<String>(
-                initialValue: _deptFilter,
-                isExpanded: true,
-                decoration: InputDecoration(
-                  labelText: "Department",
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                ),
-                items: [
-                  const DropdownMenuItem(value: 'All', child: Text("All Departments")),
-                  for (final d in _collegeDepartments)
-                    DropdownMenuItem(value: d, child: Text(d, overflow: TextOverflow.ellipsis)),
-                ],
-                onChanged: (v) => setState(() {
-                  _deptFilter = v ?? 'All';
-                  _registryPage = 0;
-                }),
-              ),
-            ),
-
-            GradientButton(
-              label: "New Enterprise",
-              icon: Icons.add,
-              width: narrow ? double.infinity : 170,
-              height: 46,
-              fontSize: 13,
-              onPressed: _showAddEnterpriseForm,
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-
-        // --- DYNAMIC YEAR REPORT BANNER ---
-        SupportYearReportBanner(selectedYear: _selectedSupportYear),
-        const SizedBox(height: 16),
-
-        // --- FILTERED DATA TABLE ---
-        Expanded(
-          child: StreamBuilder<QuerySnapshot>(
-            stream: FirebaseFirestore.instance
-                .collection('enterprises')
-                .orderBy('timestamp', descending: true)
-                .snapshots(),
-            builder: (context, snapshot) {
-              if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
-
-              final allDocs = snapshot.data!.docs;
-              final years = _supportYearsFrom(allDocs);
-
-              // Department filter (Dean sees all departments by default).
-              final deptDocs = allDocs.where((doc) {
-                final data = doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
-                return _deptFilter == 'All' ||
-                    (data['department'] ?? '').toString() == _deptFilter;
-              }).toList();
-
-              // Year tab filter.
-              final yearDocs = _selectedSupportYear == allSupportYears
-                  ? deptDocs
-                  : deptDocs.where((doc) {
-                      final data = doc.data() as Map<String, dynamic>? ?? const <String, dynamic>{};
-                      return gicNormalizeYear(data['supportYear']) == _selectedSupportYear;
-                    }).toList();
-
-              // Year-scoped sector/category filter. All Years browses every
-              // enterprise; a specific year shows one category at a time.
-              final bool categoryScoped =
-                  _selectedSupportYear != allSupportYears;
-              final categoryDocs = !categoryScoped
-                  ? yearDocs
-                  : yearDocs.where((doc) {
-                      final data = doc.data() as Map<String, dynamic>? ??
-                          const <String, dynamic>{};
-                      return _enterpriseMatchesCategory(data, _sectorTab);
-                    }).toList();
-
-              final filteredDocs = categoryDocs.where((doc) {
-                final data = doc.data() as Map<String, dynamic>;
-                final name = (data['entName'] ?? "").toString().toLowerCase();
-                final lmis = (data['lmis'] ?? "").toString().toLowerCase();
-                return name.contains(_searchQuery) || lmis.contains(_searchQuery);
-              }).toList();
-
-              // Paginate the category view so one category page stays readable
-              // instead of stacking every sector together.
-              final int pageCount = categoryScoped
-                  ? ((filteredDocs.length + _registryPageSize - 1) ~/
-                          _registryPageSize)
-                      .clamp(1, 9999)
-                  : 1;
-              final int page =
-                  categoryScoped ? _registryPage.clamp(0, pageCount - 1) : 0;
-              final int pageStart = page * _registryPageSize;
-              final pageDocs = categoryScoped
-                  ? filteredDocs.skip(pageStart).take(_registryPageSize).toList()
-                  : filteredDocs;
-
-              final Widget? yearComparison = _buildYearComparison(deptDocs);
-
-              return Column(
-                children: [
-                  if (yearComparison != null) yearComparison,
-                  if (categoryScoped) _buildSectorTabBar(),
-                  Expanded(
-                    child: filteredDocs.isEmpty
-                      ? EnterpriseRegistryEmptyState(
-                          title: _searchQuery.isNotEmpty
-                              ? "No enterprises found matching '$_searchQuery'"
-                              : _selectedSupportYear == allSupportYears
-                                  ? "No enterprises registered yet."
-                                  : "No ${_sectorTab.isEmpty ? '' : '$_sectorTab '}enterprises found for $_selectedSupportYear ዓ.ም.",
-                          subtitle: "Try another year tab, or clear the search and filters.",
-                          actions: [
-                            if (_searchQuery.isNotEmpty)
-                              OutlinedButton.icon(
-                                onPressed: () {
-                                  _searchController.clear();
-                                  setState(() {
-                                    _searchQuery = "";
-                                    _registryPage = 0;
-                                  });
-                                },
-                                icon: const Icon(Icons.clear, size: 16),
-                                label: const Text("Clear Search"),
-                              ),
-                            if (_selectedSupportYear != allSupportYears)
-                              OutlinedButton.icon(
-                                onPressed: () => _selectSupportYear(allSupportYears),
-                                icon: const Icon(Icons.calendar_view_month, size: 16),
-                                label: const Text("View All Years"),
-                              ),
-                            if (_deptFilter != 'All')
-                              OutlinedButton.icon(
-                                onPressed: () => setState(() => _deptFilter = 'All'),
-                                icon: const Icon(Icons.filter_alt_off, size: 16),
-                                label: const Text("Clear Department"),
-                              ),
-                          ],
-                        )
-                      : _buildEnterpriseRecords(pageDocs, deptDocs,
-                          startIndex: pageStart),
+              SizedBox(
+                width: narrow ? double.infinity : 280,
+                child: TextField(
+                  controller: _searchController,
+                  decoration: InputDecoration(
+                    hintText: "Search by Name or LMIS...",
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 0),
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10)),
+                    suffixIcon: _searchQuery.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(Icons.clear),
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() {
+                                _searchQuery = "";
+                                _registryPage = 0;
+                              });
+                            })
+                        : null,
                   ),
-                  if (categoryScoped && pageCount > 1)
-                    _buildRegistryPager(page, pageCount, filteredDocs.length),
+                  onChanged: (value) {
+                    setState(() {
+                      _searchQuery = value.toLowerCase();
+                      _registryPage = 0;
+                    });
+                  },
+                ),
+              ),
 
-                  // --- THE COUNTER FOOTER ---
-                  const Divider(),
-                  Padding(
-                    padding: const EdgeInsets.only(top: 10),
-                    child: narrow
-                      ? Column(
+              // Optional department filter — the Dean sees every department.
+              SizedBox(
+                width: narrow ? double.infinity : 190,
+                child: DropdownButtonFormField<String>(
+                  initialValue: _deptFilter,
+                  isExpanded: true,
+                  decoration: InputDecoration(
+                    labelText: "Department",
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 10),
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10)),
+                  ),
+                  items: [
+                    const DropdownMenuItem(
+                        value: 'All', child: Text("All Departments")),
+                    for (final d in _collegeDepartments)
+                      DropdownMenuItem(
+                          value: d,
+                          child: Text(d, overflow: TextOverflow.ellipsis)),
+                  ],
+                  onChanged: (v) => setState(() {
+                    _deptFilter = v ?? 'All';
+                    _registryPage = 0;
+                  }),
+                ),
+              ),
+
+              GradientButton(
+                label: "New Enterprise",
+                icon: Icons.add,
+                width: narrow ? double.infinity : 170,
+                height: 46,
+                fontSize: 13,
+                onPressed: _showAddEnterpriseForm,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+
+          // --- DYNAMIC YEAR REPORT BANNER ---
+          SupportYearReportBanner(selectedYear: _selectedSupportYear),
+          const SizedBox(height: 8),
+
+          // --- FILTERED DATA TABLE ---
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>(
+              stream: FirebaseFirestore.instance
+                  .collection('enterprises')
+                  .orderBy('timestamp', descending: true)
+                  .snapshots(),
+              builder: (context, snapshot) {
+                if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
+
+                final allDocs = snapshot.data!.docs;
+                final years = _supportYearsFrom(allDocs);
+
+                // Department filter (Dean sees all departments by default).
+                final deptDocs = allDocs.where((doc) {
+                  final data = doc.data() as Map<String, dynamic>? ??
+                      const <String, dynamic>{};
+                  return _deptFilter == 'All' ||
+                      (data['department'] ?? '').toString() == _deptFilter;
+                }).toList();
+
+                // Year tab filter.
+                final yearDocs = _selectedSupportYear == allSupportYears
+                    ? deptDocs
+                    : deptDocs.where((doc) {
+                        final data = doc.data() as Map<String, dynamic>? ??
+                            const <String, dynamic>{};
+                        return gicNormalizeYear(data['supportYear']) ==
+                            _selectedSupportYear;
+                      }).toList();
+
+                // Year-scoped sector/category filter. All Years browses every
+                // enterprise; a specific year shows one category at a time.
+                final bool categoryScoped =
+                    _selectedSupportYear != allSupportYears;
+                final categoryDocs = !categoryScoped
+                    ? yearDocs
+                    : yearDocs.where((doc) {
+                        final data = doc.data() as Map<String, dynamic>? ??
+                            const <String, dynamic>{};
+                        return _enterpriseMatchesCategory(data, _sectorTab);
+                      }).toList();
+
+                final filteredDocs = categoryDocs.where((doc) {
+                  final data = doc.data() as Map<String, dynamic>;
+                  final name = (data['entName'] ?? "").toString().toLowerCase();
+                  final lmis = (data['lmis'] ?? "").toString().toLowerCase();
+                  return name.contains(_searchQuery) ||
+                      lmis.contains(_searchQuery);
+                }).toList();
+
+                // Page the registry so only one readable screenful of
+                // enterprises (10 / 15 / 25, default 15) is laid out at a time.
+                final int pageCount =
+                    ((filteredDocs.length + _registryPageSize - 1) ~/
+                            _registryPageSize)
+                        .clamp(1, 9999);
+                final int page = _registryPage.clamp(0, pageCount - 1);
+                final int pageStart = page * _registryPageSize;
+                final pageDocs = filteredDocs
+                    .skip(pageStart)
+                    .take(_registryPageSize)
+                    .toList();
+
+                final Widget? yearComparison = _buildYearComparison(deptDocs);
+
+                return Column(
+                  children: [
+                    Expanded(
+                      child: SingleChildScrollView(
+                        child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            Text(
-                              _searchQuery.isEmpty
-                                ? "Total Records: ${categoryDocs.length}"
-                                : "Found ${filteredDocs.length} of ${categoryDocs.length} enterprises",
-                              style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey),
+                            if (yearComparison != null) yearComparison,
+                            if (categoryScoped) _buildSectorTabBar(),
+                            ConstrainedBox(
+                              constraints: BoxConstraints(
+                                minHeight:
+                                    (MediaQuery.sizeOf(context).height * 0.62)
+                                        .clamp(560.0, 720.0),
+                              ),
+                              child: filteredDocs.isEmpty
+                                  ? EnterpriseRegistryEmptyState(
+                                      title: _searchQuery.isNotEmpty
+                                          ? "No enterprises found matching '$_searchQuery'"
+                                          : _selectedSupportYear ==
+                                                  allSupportYears
+                                              ? "No enterprises registered yet."
+                                              : "No ${_sectorTab.isEmpty ? '' : '$_sectorTab '}enterprises found for $_selectedSupportYear ዓ.ም.",
+                                      subtitle:
+                                          "Try another year tab, or clear the search and filters.",
+                                      actions: [
+                                        if (_searchQuery.isNotEmpty)
+                                          OutlinedButton.icon(
+                                            onPressed: () {
+                                              _searchController.clear();
+                                              setState(() {
+                                                _searchQuery = "";
+                                                _registryPage = 0;
+                                              });
+                                            },
+                                            icon: const Icon(Icons.clear,
+                                                size: 16),
+                                            label: const Text("Clear Search"),
+                                          ),
+                                        if (_selectedSupportYear !=
+                                            allSupportYears)
+                                          OutlinedButton.icon(
+                                            onPressed: () => _selectSupportYear(
+                                                allSupportYears),
+                                            icon: const Icon(
+                                                Icons.calendar_view_month,
+                                                size: 16),
+                                            label: const Text("View All Years"),
+                                          ),
+                                        if (_deptFilter != 'All')
+                                          OutlinedButton.icon(
+                                            onPressed: () => setState(
+                                                () => _deptFilter = 'All'),
+                                            icon: const Icon(
+                                                Icons.filter_alt_off,
+                                                size: 16),
+                                            label:
+                                                const Text("Clear Department"),
+                                          ),
+                                      ],
+                                    )
+                                  : _buildEnterpriseRecords(pageDocs, deptDocs,
+                                      startIndex: pageStart),
                             ),
                             const SizedBox(height: 4),
-                            TextButton.icon(
-                              onPressed: () => _openEnterpriseReports(deptDocs),
-                              icon: const Icon(Icons.summarize_outlined),
-                              label: const Text("Generate Report"),
-                            ),
-                            TextButton.icon(
-                              onPressed: () => _exportToExcel(supportYear: _selectedSupportYear),
-                              icon: const Icon(Icons.file_download),
-                              label: Text(_selectedSupportYear == allSupportYears
-                                  ? "Export to Excel"
-                                  : "Export $_selectedSupportYear to Excel"),
-                            ),
-                          ],
-                        )
-                      : Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Expanded(
-                              child: Text(
-                                _searchQuery.isEmpty
-                                  ? "Total Records: ${categoryDocs.length}"
-                                  : "Found ${filteredDocs.length} of ${categoryDocs.length} enterprises",
-                                style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey),
-                              ),
-                            ),
-                            Wrap(
-                              spacing: 4,
-                              alignment: WrapAlignment.end,
-                              children: [
-                                TextButton.icon(
-                                  onPressed: () => _openEnterpriseReports(deptDocs),
-                                  icon: const Icon(Icons.summarize_outlined),
-                                  label: const Text("Generate Report"),
-                                ),
-                                TextButton.icon(
-                                  onPressed: () => _exportToExcel(supportYear: _selectedSupportYear),
-                                  icon: const Icon(Icons.file_download),
-                                  label: Text(_selectedSupportYear == allSupportYears
-                                      ? "Export to Excel"
-                                      : "Export $_selectedSupportYear to Excel"),
-                                ),
-                              ],
+                            if (pageCount > 1)
+                              _buildRegistryPager(
+                                  page, pageCount, filteredDocs.length),
+
+                            // --- THE COUNTER FOOTER ---
+                            const Divider(height: 16),
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: narrow
+                                  ? Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        Text(
+                                          _searchQuery.isEmpty
+                                              ? "Total Records: ${categoryDocs.length}"
+                                              : "Found ${filteredDocs.length} of ${categoryDocs.length} enterprises",
+                                          style: const TextStyle(
+                                              fontWeight: FontWeight.bold,
+                                              color: Colors.blueGrey),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Align(
+                                          alignment: Alignment.centerLeft,
+                                          child: _buildRowsPerPageSelector(),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        TextButton.icon(
+                                          onPressed: () =>
+                                              _openEnterpriseReports(deptDocs),
+                                          icon: const Icon(
+                                              Icons.summarize_outlined),
+                                          label: const Text("Generate Report"),
+                                        ),
+                                        TextButton.icon(
+                                          onPressed: () => _exportToExcel(
+                                              supportYear:
+                                                  _selectedSupportYear),
+                                          icon: const Icon(Icons.file_download),
+                                          label: Text(_selectedSupportYear ==
+                                                  allSupportYears
+                                              ? "Export to Excel"
+                                              : "Export $_selectedSupportYear to Excel"),
+                                        ),
+                                      ],
+                                    )
+                                  : Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            _searchQuery.isEmpty
+                                                ? "Total Records: ${categoryDocs.length}"
+                                                : "Found ${filteredDocs.length} of ${categoryDocs.length} enterprises",
+                                            style: const TextStyle(
+                                                fontWeight: FontWeight.bold,
+                                                color: Colors.blueGrey),
+                                          ),
+                                        ),
+                                        _buildRowsPerPageSelector(),
+                                        const SizedBox(width: 8),
+                                        Wrap(
+                                          spacing: 4,
+                                          alignment: WrapAlignment.end,
+                                          children: [
+                                            TextButton.icon(
+                                              onPressed: () =>
+                                                  _openEnterpriseReports(
+                                                      deptDocs),
+                                              icon: const Icon(
+                                                  Icons.summarize_outlined),
+                                              label:
+                                                  const Text("Generate Report"),
+                                            ),
+                                            TextButton.icon(
+                                              onPressed: () => _exportToExcel(
+                                                  supportYear:
+                                                      _selectedSupportYear),
+                                              icon: const Icon(
+                                                  Icons.file_download),
+                                              label: Text(_selectedSupportYear ==
+                                                      allSupportYears
+                                                  ? "Export to Excel"
+                                                  : "Export $_selectedSupportYear to Excel"),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
                             ),
                           ],
                         ),
-                  ),
+                      ),
+                    ),
 
-                  // --- EXCEL-STYLE YEAR TABS (docked at the card bottom) ---
-                  SupportYearTabBar(
-                    years: years,
-                    selectedYear: _selectedSupportYear,
-                    onYearSelected: _selectSupportYear,
-                    onAddYear: () => _addSupportYear(years),
-                    onYearEdit: (year) => _editSupportYear(year, years),
-                    onYearDelete: _deleteSupportYear,
-                  ),
-                ],
-              );
-            },
+                    // --- EXCEL-STYLE YEAR TABS (docked at the card bottom) ---
+                    SupportYearTabBar(
+                      years: years,
+                      selectedYear: _selectedSupportYear,
+                      onYearSelected: _selectSupportYear,
+                      onAddYear: () => _addSupportYear(years),
+                      onYearEdit: (year) => _editSupportYear(year, years),
+                      onYearDelete: _deleteSupportYear,
+                    ),
+                  ],
+                );
+              },
+            ),
           ),
-        ),
-      ],
-    ),
-  );
-}
+        ],
+      ),
+    );
+  }
 
   /// Category tab bar shown above the registry when a specific support year is
   /// selected: Construction, Trade, any custom categories for that year, and
@@ -2284,8 +2351,8 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
   Widget _buildSectorTabBar() {
     final tabs = _sectorTabsFor(_selectedSupportYear);
     return Container(
-      height: 46,
-      margin: const EdgeInsets.only(bottom: 12),
+      height: 42,
+      margin: const EdgeInsets.only(bottom: 8),
       decoration: BoxDecoration(
         color: const Color(0xFFF8FAFC),
         borderRadius: BorderRadius.circular(10),
@@ -2309,8 +2376,8 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
                     child: InkWell(
                       onTap: () => _addSectorTab(_selectedSupportYear),
                       child: Container(
-                        width: 44,
-                        height: 44,
+                        width: 42,
+                        height: 42,
                         alignment: Alignment.center,
                         child: const Icon(Icons.add_rounded,
                             size: 20, color: Color(0xFF475569)),
@@ -2381,6 +2448,39 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
     return department == target || department.contains(target);
   }
 
+Widget _buildRowsPerPageSelector() {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text('Rows per page',
+            style: TextStyle(fontSize: 12, color: Color(0xFF64748B))),
+        const SizedBox(width: 6),
+        DropdownButtonHideUnderline(
+          child: DropdownButton<int>(
+            value: _registryPageSize,
+            isDense: true,
+            borderRadius: BorderRadius.circular(8),
+            style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFF334155)),
+            items: [
+              for (final size in _registryPageSizeOptions)
+                DropdownMenuItem(value: size, child: Text('$size')),
+            ],
+            onChanged: (v) {
+              if (v == null) return;
+              setState(() {
+                _registryPageSize = v;
+                _registryPage = 0;
+              });
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildRegistryPager(int page, int pageCount, int total) {
     final int from = page * _registryPageSize + 1;
     final int to = ((page + 1) * _registryPageSize).clamp(0, total);
@@ -2434,6 +2534,8 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
     final bool narrow = MediaQuery.sizeOf(context).width < 700;
     if (narrow) {
       return ListView.builder(
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
         padding: const EdgeInsets.only(bottom: 8),
         itemCount: filteredDocs.length,
         itemBuilder: (context, index) {
@@ -2470,83 +2572,145 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
         },
       );
     }
-    return                       SingleChildScrollView(
-                          scrollDirection: Axis.vertical,
-                          child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: DataTable(
-                              headingRowColor: WidgetStateProperty.all(const Color(0xFFF1F5F9)),
-                              columnSpacing: 22,
-                              columns: const [
-                                DataColumn(label: Text("#", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("LMIS #", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("የኢንተርፕራይዙ ስም / Enterprise Name", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("የሙያ ዘርፍ / Sector", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("Owning Department", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("ወ / Male", style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
-                                DataColumn(label: Text("ሴ / Female", style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
-                                DataColumn(label: Text("ድ / Total", style: TextStyle(fontWeight: FontWeight.bold)), numeric: true),
-                                DataColumn(label: Text("ቆይታ / Progression", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("Capital (Initial / Current)", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("የተወካይ ስም / Representative", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("ስልክ ቁጥር / Phone", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("ወረዳ / Woreda", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("ልዩ ቦታ / Location", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("Model?", style: TextStyle(fontWeight: FontWeight.bold))),
-                                DataColumn(label: Text("Actions", style: TextStyle(fontWeight: FontWeight.bold))),
-                              ],
-                              rows: filteredDocs.asMap().entries.map((entry) {
-                                final int index = entry.key;
-                                final doc = entry.value;
-                                final data = doc.data() as Map<String, dynamic>;
-                                final bool isModel = data['isModel'] ?? false;
-                                final int male = (data['maleCount'] as num?)?.toInt() ?? 0;
-                                final int female = (data['femaleCount'] as num?)?.toInt() ?? 0;
-                                final String lat = (data['lat'] ?? '').toString();
-                                final String lng = (data['lng'] ?? '').toString();
-                                return DataRow(cells: [
-                                  DataCell(Text("${startIndex + index + 1}")),
-                                  DataCell(Text((data['lmis'] ?? "").toString())),
-                                  DataCell(Text((data['entName'] ?? "").toString(),
-                                      style: const TextStyle(fontWeight: FontWeight.w600))),
-                                  DataCell(Text((data['sector'] ?? "").toString())),
-                                  DataCell(Text((data['department'] ?? "—").toString())),
-                                  DataCell(Text("$male")),
-                                  DataCell(Text("$female")),
-                                  DataCell(Text("${male + female}",
-                                      style: const TextStyle(fontWeight: FontWeight.bold))),
-                                  DataCell(gicProgressionCell(data)),
-                                  DataCell(gicCapitalCell(data)),
-                                  DataCell(Text((data['repName'] ?? "").toString())),
-                                  DataCell(Text((data['phone'] ?? "").toString())),
-                                  DataCell(Text((data['woreda'] ?? "").toString())),
-                                  DataCell(Text(
-                                    lat.isEmpty && lng.isEmpty ? "—" : "$lat, $lng",
-                                    style: const TextStyle(fontSize: 12, color: Colors.blueGrey),
-                                  )),
-                                  DataCell(IconButton(
-                                    icon: Icon(isModel ? Icons.star : Icons.star_border, color: Colors.amber),
-                                    onPressed: () => _toggleModel(doc, data),
-                                  )),
-                                  DataCell(Row(mainAxisSize: MainAxisSize.min, children: [
-                                    _actionIcon(Icons.visibility_rounded, "View Details",
-                                        const Color(0xFF2563EB), () => _showEnterpriseDetails(data)),
-                                    const SizedBox(width: 6),
-                                    _actionIcon(Icons.edit_rounded, "Edit / Update Progress",
-                                        const Color(0xFF0D9488), () => _showEditEnterpriseDialog(doc, data)),
-                                    const SizedBox(width: 6),
-                                    _actionIcon(Icons.summarize_outlined, "Generate Report",
-                                        const Color(0xFF7C3AED), () => _openEnterpriseReports(deptDocs,
-                                            initialData: data, initialId: doc.id)),
-                                    const SizedBox(width: 6),
-                                    _actionIcon(Icons.delete_rounded, "Delete Enterprise",
-                                        const Color(0xFFDC2626), () => _confirmDeleteEnterprise(doc, data)),
-                                  ])),
-                                ]);
-                              }).toList(),
-                            ),
-                          ),
-                        );
+    // Fixed column widths keep the long Amharic status / support label from
+    // spilling over its neighbouring cell; the table scrolls horizontally
+    // when the viewport is narrower than the sum of the columns.
+    const double wIndex = 40;
+    const double wLmis = 100;
+    const double wName = 210;
+    const double wSector = 130;
+    const double wDept = 150;
+    const double wCount = 58;
+    const double wProgression = 200;
+    const double wCapital = 150;
+    const double wRep = 160;
+    const double wPhone = 120;
+    const double wWoreda = 100;
+    const double wLocation = 140;
+    const double wModel = 64;
+    const double wActions = 170;
+
+    Widget headerCell(String label, double width) => SizedBox(
+          width: width,
+          child: Text(label,
+              softWrap: true,
+              style:
+                  const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5)),
+        );
+    Widget textCell(String text, double width, {TextStyle? style}) => SizedBox(
+          width: width,
+          child: Text(text, softWrap: true, style: style),
+        );
+
+    // Align keeps the table at its natural height inside the generous
+    // minimum-height slot reserved for it above.
+    return Align(
+      alignment: Alignment.topLeft,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: DataTable(
+          headingRowColor: WidgetStateProperty.all(const Color(0xFFF1F5F9)),
+          columnSpacing: 16,
+          horizontalMargin: 12,
+          dataRowMinHeight: 52,
+          dataRowMaxHeight: 132,
+          columns: [
+            DataColumn(label: headerCell("#", wIndex)),
+            DataColumn(label: headerCell("LMIS #", wLmis)),
+            DataColumn(
+                label: headerCell("የኢንተርፕራይዙ ስም / Enterprise Name", wName)),
+            DataColumn(label: headerCell("የሙያ ዘርፍ / Sector", wSector)),
+            DataColumn(label: headerCell("Owning Department", wDept)),
+            DataColumn(label: headerCell("ወ / Male", wCount), numeric: true),
+            DataColumn(label: headerCell("ሴ / Female", wCount), numeric: true),
+            DataColumn(label: headerCell("ድ / Total", wCount), numeric: true),
+            DataColumn(label: headerCell("ቆይታ / Progression", wProgression)),
+            DataColumn(
+                label: headerCell("Capital (Initial / Current)", wCapital)),
+            DataColumn(label: headerCell("የተወካይ ስም / Representative", wRep)),
+            DataColumn(label: headerCell("ስልክ ቁጥር / Phone", wPhone)),
+            DataColumn(label: headerCell("ወረዳ / Woreda", wWoreda)),
+            DataColumn(label: headerCell("ልዩ ቦታ / Location", wLocation)),
+            DataColumn(label: headerCell("Model?", wModel)),
+            DataColumn(label: headerCell("Actions", wActions)),
+          ],
+          rows: filteredDocs.asMap().entries.map((entry) {
+            final int index = entry.key;
+            final doc = entry.value;
+            final data = doc.data() as Map<String, dynamic>;
+            final bool isModel = data['isModel'] ?? false;
+            final int male = (data['maleCount'] as num?)?.toInt() ?? 0;
+            final int female = (data['femaleCount'] as num?)?.toInt() ?? 0;
+            final String lat = (data['lat'] ?? '').toString();
+            final String lng = (data['lng'] ?? '').toString();
+            return DataRow(cells: [
+              DataCell(textCell("${startIndex + index + 1}", wIndex)),
+              DataCell(textCell((data['lmis'] ?? "").toString(), wLmis)),
+              DataCell(textCell((data['entName'] ?? "").toString(), wName,
+                  style: const TextStyle(fontWeight: FontWeight.w600))),
+              DataCell(textCell((data['sector'] ?? "").toString(), wSector)),
+              DataCell(textCell((data['department'] ?? "—").toString(), wDept)),
+              DataCell(textCell("$male", wCount)),
+              DataCell(textCell("$female", wCount)),
+              DataCell(textCell("${male + female}", wCount,
+                  style: const TextStyle(fontWeight: FontWeight.bold))),
+              DataCell(SizedBox(
+                  width: wProgression, child: gicProgressionCell(data))),
+              DataCell(SizedBox(width: wCapital, child: gicCapitalCell(data))),
+              DataCell(textCell((data['repName'] ?? "").toString(), wRep)),
+              DataCell(textCell((data['phone'] ?? "").toString(), wPhone)),
+              DataCell(textCell((data['woreda'] ?? "").toString(), wWoreda)),
+              DataCell(textCell(
+                lat.isEmpty && lng.isEmpty ? "—" : "$lat, $lng",
+                wLocation,
+                style: const TextStyle(fontSize: 12, color: Colors.blueGrey),
+              )),
+              DataCell(SizedBox(
+                width: wModel,
+                child: IconButton(
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints.tightFor(width: 36, height: 36),
+                  icon: Icon(isModel ? Icons.star : Icons.star_border,
+                      color: Colors.amber),
+                  onPressed: () => _toggleModel(doc, data),
+                ),
+              )),
+              DataCell(SizedBox(
+                width: wActions,
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  _actionIcon(
+                      Icons.visibility_rounded,
+                      "View Details",
+                      const Color(0xFF2563EB),
+                      () => _showEnterpriseDetails(data)),
+                  const SizedBox(width: 6),
+                  _actionIcon(
+                      Icons.edit_rounded,
+                      "Edit / Update Progress",
+                      const Color(0xFF0D9488),
+                      () => _showEditEnterpriseDialog(doc, data)),
+                  const SizedBox(width: 6),
+                  _actionIcon(
+                      Icons.summarize_outlined,
+                      "Generate Report",
+                      const Color(0xFF7C3AED),
+                      () => _openEnterpriseReports(deptDocs,
+                          initialData: data, initialId: doc.id)),
+                  const SizedBox(width: 6),
+                  _actionIcon(
+                      Icons.delete_rounded,
+                      "Delete Enterprise",
+                      const Color(0xFFDC2626),
+                      () => _confirmDeleteEnterprise(doc, data)),
+                ]),
+              )),
+            ]);
+          }).toList(),
+        ),
+      ),
+    );
   }
   Widget _buildModelEnterpriseView() {
   final bool narrow = MediaQuery.sizeOf(context).width < 700;
