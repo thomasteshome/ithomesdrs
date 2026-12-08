@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -14,6 +15,8 @@ import 'notification_service.dart';
 import 'validators.dart';
 import 'firestore_safe.dart';
 import 'change_password.dart';
+import 'profile_edit.dart';
+import 'widgets/user_account_menu.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:syncfusion_flutter_charts/charts.dart';
 
@@ -493,6 +496,11 @@ class _DeanDashboardState extends State<DeanDashboard> {
   // are derived from report dates rather than the enterprise registry.
   final Set<String> _reportCustomYears = <String>{};
   final Set<String> _reportDeletedYears = <String>{};
+
+  // --- System Overview year filter ---
+  // Filters every metric and chart on the Home tab. Defaults to all years and
+  // is populated with whichever support years the loaded records carry.
+  String _overviewYear = allSupportYears;
 
   // --- Staff & Field Operations ---
   // Stable streams: searching/filtering the directory must not resubscribe.
@@ -1641,14 +1649,12 @@ Future<LatLng?> _showMapPickerDialog(BuildContext context) async {
             const SizedBox(width: 10),
             Container(width: 1, height: 30, color: AppPalette.border),
           ],
-          if (!isMobile) ...[
-            SizedBox(width: isWide ? 14 : 4),
-            const CircleAvatar(
-              radius: 18,
-              backgroundColor: AppPalette.primary,
-              child: Icon(Icons.person, color: Colors.white, size: 20),
-            ),
-          ],
+          SizedBox(width: isWide ? 14 : 4),
+          const UserAccountMenuButton(
+            radius: 18,
+            backgroundColor: AppPalette.primary,
+            foregroundColor: Colors.white,
+          ),
         ],
       ),
     );
@@ -4209,8 +4215,19 @@ Widget _buildOverview() {
             return const Center(child: CircularProgressIndicator());
           }
 
-          final entDocs = entSnapshot.data?.docs ?? [];
-          final planDocs = planSnapshot.data?.docs ?? [];
+          final allEntDocs = entSnapshot.data?.docs ?? [];
+          final allPlanDocs = planSnapshot.data?.docs ?? [];
+
+          // Keep the selected year valid when records are added or removed.
+          final years = _overviewYears(allEntDocs, allPlanDocs);
+          final selectedYear =
+              years.contains(_overviewYear) ? _overviewYear : allSupportYears;
+
+          final entDocs = _filterOverviewByYear(allEntDocs, selectedYear);
+          final planDocs = _filterOverviewByYear(allPlanDocs, selectedYear);
+          final bool noDataForYear = selectedYear != allSupportYears &&
+              entDocs.isEmpty &&
+              planDocs.isEmpty;
 
           final bool narrow = MediaQuery.sizeOf(context).width < 700;
           return SingleChildScrollView(
@@ -4218,22 +4235,21 @@ Widget _buildOverview() {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text("System Overview",
-                  style: TextStyle(fontSize: narrow ? 22 : 26, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 25),
+                _buildOverviewHeader(years, selectedYear, narrow),
+                const SizedBox(height: 20),
 
-                // SECTION 1: THE TOP CARDS
-                _buildSummaryRow(entDocs, planDocs, narrow),
-
-                const SizedBox(height: 30),
-
-                // SECTION 2: THE GRAPHS
-                _buildDetailedAnalytics(entDocs, planDocs),
-
-                const SizedBox(height: 30),
-
-                // SECTION 3: PLAN STATUS + DEPARTMENT ANALYTICS
-                _buildPlanStatusAnalytics(entDocs, planDocs),
+                if (noDataForYear)
+                  _buildOverviewEmptyYear(selectedYear)
+                else ...[
+                  // SECTION 1: THE TOP CARDS
+                  _buildSummaryRow(entDocs, planDocs, narrow),
+                  const SizedBox(height: 30),
+                  // SECTION 2: THE GRAPHS
+                  _buildDetailedAnalytics(entDocs, planDocs),
+                  const SizedBox(height: 30),
+                  // SECTION 3: PLAN STATUS + DEPARTMENT ANALYTICS
+                  _buildPlanStatusAnalytics(entDocs, planDocs),
+                ],
               ],
             ),
           );
@@ -4242,6 +4258,164 @@ Widget _buildOverview() {
     },
   );
 }  
+
+// Header row for System Overview: title, filter hint and the year selector.
+// Stacks vertically on narrow screens so nothing overflows.
+Widget _buildOverviewHeader(
+    List<String> years, String selectedYear, bool narrow) {
+  final Widget title = Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text("System Overview",
+          style: TextStyle(
+              fontSize: narrow ? 22 : 26, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 4),
+      Text(
+        selectedYear == allSupportYears
+            ? 'Showing all support years'
+            : 'Filtered to support year $selectedYear',
+        style: const TextStyle(fontSize: 12.5, color: AppPalette.textMuted),
+      ),
+    ],
+  );
+  final Widget selector = _buildOverviewYearSelector(years, selectedYear);
+  if (narrow) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [title, const SizedBox(height: 12), selector],
+    );
+  }
+  return Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Expanded(child: title),
+      const SizedBox(width: 16),
+      selector,
+    ],
+  );
+}
+
+// Clean dropdown used to filter the whole System Overview by support year.
+Widget _buildOverviewYearSelector(List<String> years, String selectedYear) {
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+    decoration: BoxDecoration(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: AppPalette.border),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(Icons.calendar_month_rounded,
+            size: 18, color: AppPalette.primary),
+        const SizedBox(width: 8),
+        const Text('Year',
+            style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: AppPalette.textSecondary)),
+        const SizedBox(width: 6),
+        DropdownButtonHideUnderline(
+          child: DropdownButton<String>(
+            value: selectedYear,
+            isDense: true,
+            style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: AppPalette.textPrimary),
+            items: [
+              for (final year in <String>[allSupportYears, ...years])
+                DropdownMenuItem<String>(
+                  value: year,
+                  child: Text(year == allSupportYears ? 'All Years' : year),
+                ),
+            ],
+            onChanged: (value) {
+              if (value == null || value == _overviewYear) return;
+              setState(() => _overviewYear = value);
+            },
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+// Shown when the selected year has no enterprise or plan records.
+Widget _buildOverviewEmptyYear(String year) {
+  return Container(
+    width: double.infinity,
+    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 40),
+    decoration: BoxDecoration(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(15),
+      border: Border.all(color: AppPalette.border),
+    ),
+    child: Column(
+      children: [
+        Icon(Icons.event_busy_rounded,
+            size: 48, color: Colors.grey.shade400),
+        const SizedBox(height: 12),
+        Text('No records for $year',
+            style: const TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: AppPalette.textPrimary)),
+        const SizedBox(height: 6),
+        const Text(
+          'Select another year or "All Years" to see the system metrics.',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 13, color: AppPalette.textMuted),
+        ),
+      ],
+    ),
+  );
+}
+
+/// Every year present in the loaded enterprise and plan records, newest first.
+List<String> _overviewYears(List<QueryDocumentSnapshot> entDocs,
+    List<QueryDocumentSnapshot> planDocs) {
+  final years = <String>{};
+  for (final doc in <QueryDocumentSnapshot>[...entDocs, ...planDocs]) {
+    final year = _overviewYearOf(doc.data() as Map<String, dynamic>?);
+    if (year.isNotEmpty) years.add(year);
+  }
+  return years.toList()..sort((a, b) => b.compareTo(a));
+}
+
+List<QueryDocumentSnapshot> _filterOverviewByYear(
+    List<QueryDocumentSnapshot> docs, String year) {
+  if (year == allSupportYears) return docs;
+  return docs
+      .where((doc) =>
+          _overviewYearOf(doc.data() as Map<String, dynamic>?) == year)
+      .toList();
+}
+
+/// The year a record belongs to: an explicit `supportYear`, `year` or
+/// `fiscalYear` when present, otherwise the year of `createdAt`/`timestamp`.
+/// Records with no usable year return an empty string and are never counted
+/// under a specific year (they still appear under "All Years").
+String _overviewYearOf(Map<String, dynamic>? data) {
+  if (data == null) return '';
+  for (final key in const ['supportYear', 'year', 'fiscalYear']) {
+    final raw = (data[key] ?? '').toString().trim();
+    if (raw.isEmpty) continue;
+    final match = RegExp(r'\d{4}').firstMatch(raw);
+    return match?.group(0) ?? raw;
+  }
+  final raw = data['createdAt'] ?? data['timestamp'];
+  DateTime? date;
+  if (raw is Timestamp) {
+    date = raw.toDate();
+  } else if (raw is DateTime) {
+    date = raw;
+  } else if (raw != null) {
+    date = DateTime.tryParse(raw.toString());
+  }
+  return date?.year.toString() ?? '';
+}
 
 Widget _buildSummaryRow(List<QueryDocumentSnapshot> entDocs, List<QueryDocumentSnapshot> planDocs, [bool narrow = false]) {
   int totalEnts = entDocs.length;
@@ -6639,11 +6813,27 @@ Widget _buildSettingsView() {
         GridView.count(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
-          crossAxisCount: 2, // Two cards per row
-          childAspectRatio: 2.5,
+          crossAxisCount: narrow ? 1 : 2, // Stack cards on phones
+          childAspectRatio: narrow ? 3.0 : 2.5,
           crossAxisSpacing: 20,
           mainAxisSpacing: 20,
           children: [
+            _settingsTile(
+              title: "Profile Edit",
+              subtitle: "Photo, name & contact details",
+              icon: Icons.manage_accounts_rounded,
+              color: Colors.indigo,
+              onTap: () async {
+                final updated = await showProfileEditDialog(context);
+                if (!mounted || updated == null) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text("Profile updated successfully."),
+                    behavior: SnackBarBehavior.floating,
+                  ),
+                );
+              },
+            ),
             _settingsTile(
               title: "Regional Data",
               subtitle: "Edit Woredas & Kebeles",
@@ -6653,17 +6843,17 @@ Widget _buildSettingsView() {
             ),
             _settingsTile(
               title: "Sector Categories",
-              subtitle: "Automotive, Textile, etc.",
+              subtitle: "ከ/ግብርና፣ ኮብል ንጣፍ፣ እንጨት እና ሌሎች ዘርፎች",
               icon: Icons.category_rounded,
               color: Colors.orange,
-              onTap: () => _showComingSoon("Sector Management"),
+              onTap: _showSectorRegistry,
             ),
             _settingsTile(
               title: "Backup & Export",
-              subtitle: "Download CSV/Excel Reports",
+              subtitle: "Download CSV/JSON Reports",
               icon: Icons.cloud_download_rounded,
               color: Colors.green,
-              onTap: () => _showComingSoon("Data Export"),
+              onTap: _showBackupExportDialog,
             ),
             _settingsTile(
               title: "Change Password",
@@ -6729,6 +6919,180 @@ void _showComingSoon(String feature) {
     SnackBar(content: Text("$feature module is being finalized for GIC.")),
   );
 }
+
+// ---------------------------------------------------------------------------
+// Settings: Sector & support registry
+// ---------------------------------------------------------------------------
+Future<void> _showSectorRegistry() async {
+  await showDialog<void>(
+    context: context,
+    builder: (_) => const _SectorSupportRegistryDialog(),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Settings: Backup & Export
+// ---------------------------------------------------------------------------
+Future<void> _showBackupExportDialog() async {
+  final choice = await showDialog<String>(
+    context: context,
+    builder: (_) => const _BackupExportDialog(),
+  );
+  if (!mounted || choice == null) return;
+  await _runBackupExport(choice);
+}
+
+Future<void> _runBackupExport(String choice) async {
+  final messenger = ScaffoldMessenger.of(context);
+  messenger.showSnackBar(const SnackBar(
+    content: Text('Preparing export…'),
+    duration: Duration(seconds: 2),
+    behavior: SnackBarBehavior.floating,
+  ));
+
+  try {
+    final firestore = FirebaseFirestore.instance;
+    switch (choice) {
+      case 'enterprises':
+        final snap = await firestore.collection('enterprises').get();
+        final wrote = await _saveCsvExport('GIC_Enterprises', snap.docs);
+        _exportNotice(messenger, wrote, 'Enterprise registry');
+        break;
+      case 'staff':
+        final snap = await firestore.collection('users').get();
+        final wrote = await _saveCsvExport('GIC_Staff_Directory', snap.docs);
+        _exportNotice(messenger, wrote, 'Staff directory');
+        break;
+      case 'reports':
+        final snap = await firestore
+            .collection('expert_plans')
+            .where('status', isEqualTo: 'Completed')
+            .get();
+        final wrote = await _saveCsvExport('GIC_Support_Reports', snap.docs);
+        _exportNotice(messenger, wrote, 'Support reports');
+        break;
+      case 'backup':
+        final results = await Future.wait<QuerySnapshot>([
+          firestore.collection('enterprises').get(),
+          firestore.collection('users').get(),
+          firestore.collection('expert_plans').get(),
+        ]);
+        final hasData = results.any((snap) => snap.docs.isNotEmpty);
+        if (hasData) {
+          Map<String, dynamic> collectionPayload(QuerySnapshot snap) => {
+                for (final doc in snap.docs)
+                  doc.id: _jsonSafe(doc.data()),
+              };
+          final payload = <String, dynamic>{
+            'exportedAt': DateTime.now().toIso8601String(),
+            'enterprises': collectionPayload(results[0]),
+            'users': collectionPayload(results[1]),
+            'expert_plans': collectionPayload(results[2]),
+          };
+          await FileSaver.instance.saveFile(
+            name: 'GIC_Backup_${DateFormat('yyyyMMdd_HHmm').format(DateTime.now())}',
+            bytes: Uint8List.fromList(utf8.encode(
+                const JsonEncoder.withIndent('  ').convert(payload))),
+            ext: 'json',
+            mimeType: MimeType.json,
+          );
+        }
+        _exportNotice(messenger, hasData, 'Full backup');
+        break;
+    }
+  } catch (e) {
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(
+      content: Text('Export failed: $e'),
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: const Color(0xFFDC2626),
+    ));
+  }
+}
+
+/// Writes [docs] to a CSV download. Returns false when there was nothing to
+/// export (so the caller can show a clear empty notice).
+Future<bool> _saveCsvExport(
+    String fileName, List<DocumentSnapshot> docs) async {
+  if (docs.isEmpty) return false;
+
+  final keys = <String>{};
+  for (final doc in docs) {
+    final data = doc.data() as Map<String, dynamic>? ?? const {};
+    keys.addAll(data.keys);
+  }
+  final columns = keys.toList()..sort();
+
+  final buffer = StringBuffer();
+  buffer.writeln(
+      ['Document ID', ...columns].map(_csvField).join(','));
+  for (final doc in docs) {
+    final data = doc.data() as Map<String, dynamic>? ?? const {};
+    buffer.writeln([
+      doc.id,
+      for (final column in columns) _csvValue(data[column]),
+    ].map(_csvField).join(','));
+  }
+
+  await FileSaver.instance.saveFile(
+    name: fileName,
+    bytes: Uint8List.fromList(utf8.encode(buffer.toString())),
+    ext: 'csv',
+    mimeType: MimeType.csv,
+  );
+  return true;
+}
+
+void _exportNotice(
+    ScaffoldMessengerState messenger, bool wrote, String label) {
+  messenger.hideCurrentSnackBar();
+  messenger.showSnackBar(SnackBar(
+    content: Text(wrote
+        ? '$label exported successfully.'
+        : 'No $label records to export yet.'),
+    behavior: SnackBarBehavior.floating,
+  ));
+}
+
+String _csvField(String value) {
+  final needsQuotes = value.contains(',') ||
+      value.contains('"') ||
+      value.contains('\n') ||
+      value.contains('\r');
+  final escaped = value.replaceAll('"', '""');
+  return needsQuotes ? '"$escaped"' : escaped;
+}
+
+String _csvValue(dynamic value) {
+  if (value == null) return '';
+  if (value is Timestamp) return value.toDate().toIso8601String();
+  if (value is DateTime) return value.toIso8601String();
+  if (value is List) return value.map((e) => e.toString()).join('; ');
+  if (value is Map) return jsonEncode(_jsonSafe(value));
+  return value.toString();
+}
+
+/// Converts Firestore values (Timestamps, GeoPoints, nested maps/lists) into
+/// something `jsonEncode` can serialise for the full-backup download.
+dynamic _jsonSafe(dynamic value) {
+  if (value == null || value is String || value is num || value is bool) {
+    return value;
+  }
+  if (value is Timestamp) return value.toDate().toIso8601String();
+  if (value is DateTime) return value.toIso8601String();
+  if (value is GeoPoint) {
+    return {'lat': value.latitude, 'lng': value.longitude};
+  }
+  if (value is Map) {
+    return {
+      for (final entry in value.entries)
+        entry.key.toString(): _jsonSafe(entry.value),
+    };
+  }
+  if (value is Iterable) return [for (final item in value) _jsonSafe(item)];
+  return value.toString();
+}
+
 
 Widget _buildWoredaBarChart(List<QueryDocumentSnapshot> docs) {
   // 1. Group data by Woreda
@@ -6927,6 +7291,274 @@ class _SectorTabDialogState extends State<_SectorTabDialog> {
         ),
         ElevatedButton(onPressed: _submit, child: const Text('Add Category')),
       ],
+    );
+  }
+}
+
+/// Export destinations shown from the Backup & Export settings card.
+class _BackupExportDialog extends StatelessWidget {
+  const _BackupExportDialog();
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: const Row(
+        children: [
+          Icon(Icons.cloud_download_rounded,
+              color: AppPalette.primary, size: 26),
+          SizedBox(width: 10),
+          Expanded(
+            child: Text('Backup & Export', textAlign: TextAlign.center),
+          ),
+        ],
+      ),
+      contentPadding: const EdgeInsets.fromLTRB(0, 18, 0, 0),
+      content: SizedBox(
+        width: AppPalette.dialogWidth(context, max: 420),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _option(
+              context,
+              icon: Icons.business_rounded,
+              title: 'Enterprises',
+              subtitle: 'CSV of every enterprise registry record',
+              value: 'enterprises',
+            ),
+            _option(
+              context,
+              icon: Icons.groups_rounded,
+              title: 'Staff Directory',
+              subtitle: 'CSV of registered staff accounts',
+              value: 'staff',
+            ),
+            _option(
+              context,
+              icon: Icons.description_rounded,
+              title: 'Support Reports',
+              subtitle: 'CSV of completed field support reports',
+              value: 'reports',
+            ),
+            const Divider(height: 1),
+            _option(
+              context,
+              icon: Icons.backup_rounded,
+              title: 'Full Backup',
+              subtitle: 'JSON snapshot of enterprises, staff and reports',
+              value: 'backup',
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Close',
+              style: TextStyle(color: AppPalette.textMuted)),
+        ),
+      ],
+    );
+  }
+
+  Widget _option(
+    BuildContext context, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required String value,
+  }) {
+    return ListTile(
+      leading: Icon(icon, color: AppPalette.primary),
+      title: Text(title,
+          style: const TextStyle(fontWeight: FontWeight.w700)),
+      subtitle: Text(subtitle),
+      trailing: const Icon(Icons.download_rounded, size: 20),
+      onTap: () => Navigator.pop(context, value),
+    );
+  }
+}
+
+/// Read-only registry of the enterprise sectors used across the app, with live
+/// counts from the `enterprises` collection, plus the support types recorded on
+/// enterprise records. Opened from the "Sector Categories" settings card.
+class _SectorSupportRegistryDialog extends StatelessWidget {
+  const _SectorSupportRegistryDialog();
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: const Row(
+        children: [
+          Icon(Icons.category_rounded,
+              color: AppPalette.primary, size: 26),
+          SizedBox(width: 10),
+          Expanded(
+            child: Text('Sector & Support Registry',
+                textAlign: TextAlign.center),
+          ),
+        ],
+      ),
+      contentPadding: const EdgeInsets.fromLTRB(0, 16, 0, 0),
+      content: SizedBox(
+        width: AppPalette.dialogWidth(context, max: 460),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 460),
+          child: FutureBuilder<QuerySnapshot>(
+            future:
+                FirebaseFirestore.instance.collection('enterprises').get(),
+            builder: (context, snapshot) {
+              if (snapshot.connectionState == ConnectionState.waiting) {
+                return const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 40),
+                  child: Center(child: CircularProgressIndicator()),
+                );
+              }
+              if (snapshot.hasError) {
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 10, 20, 30),
+                  child: Text(
+                    'Could not load the registry: ${snapshot.error}',
+                    style: const TextStyle(
+                        fontSize: 12.5, color: Color(0xFF991B1B)),
+                  ),
+                );
+              }
+
+              final docs = snapshot.data?.docs ?? [];
+              final sectorCounts = <String, int>{};
+              final supportCounts = <String, int>{};
+              for (final doc in docs) {
+                final data =
+                    doc.data() as Map<String, dynamic>? ?? const {};
+                final sector = (data['sector'] ?? '').toString().trim();
+                final key = sector.isEmpty ? 'Unspecified' : sector;
+                sectorCounts[key] = (sectorCounts[key] ?? 0) + 1;
+                for (final tag in gicSupportTags(data)) {
+                  supportCounts[tag] = (supportCounts[tag] ?? 0) + 1;
+                }
+              }
+
+              // Canonical sectors first, then any legacy/extra values found in
+              // records so nothing registered is hidden from the Dean.
+              final sectors = <String>[..._enterpriseSectors];
+              for (final key in sectorCounts.keys) {
+                if (!sectors.contains(key)) sectors.add(key);
+              }
+              final supports = supportCounts.keys.toList()..sort();
+
+              return SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${docs.length} ${docs.length == 1 ? 'enterprise' : 'enterprises'} '
+                      'across ${sectorCounts.length} ${sectorCounts.length == 1 ? 'sector' : 'sectors'}',
+                      style: const TextStyle(
+                          fontSize: 12.5, color: AppPalette.textMuted),
+                    ),
+                    const SizedBox(height: 14),
+                    _sectionTitle('Enterprise Sectors'),
+                    const SizedBox(height: 8),
+                    for (final sector in sectors)
+                      _registryRow(
+                        label: sector,
+                        count: sectorCounts[sector] ?? 0,
+                        icon: Icons.category_outlined,
+                      ),
+                    const SizedBox(height: 16),
+                    _sectionTitle('Support Types'),
+                    const SizedBox(height: 8),
+                    if (supports.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 6),
+                        child: Text(
+                          'No support types recorded yet.',
+                          style: TextStyle(
+                              fontSize: 12.5, color: AppPalette.textMuted),
+                        ),
+                      )
+                    else
+                      for (final support in supports)
+                        _registryRow(
+                          label: support,
+                          count: supportCounts[support] ?? 0,
+                          icon: Icons.volunteer_activism_outlined,
+                        ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Close',
+              style: TextStyle(color: AppPalette.textMuted)),
+        ),
+      ],
+    );
+  }
+
+  Widget _sectionTitle(String text) {
+    return Text(
+      text,
+      style: const TextStyle(
+        fontSize: 13,
+        fontWeight: FontWeight.w800,
+        color: AppPalette.textPrimary,
+      ),
+    );
+  }
+
+  Widget _registryRow({
+    required String label,
+    required int count,
+    required IconData icon,
+  }) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: AppPalette.border),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, size: 16, color: AppPalette.textMuted),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              label,
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: AppPalette.textPrimary,
+              ),
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+            decoration: BoxDecoration(
+              color: AppPalette.primary.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: Text(
+              '$count',
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: AppPalette.primary,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

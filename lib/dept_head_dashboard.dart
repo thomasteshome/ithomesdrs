@@ -17,6 +17,7 @@ import 'validators.dart';
 import 'pdf_reports.dart';
 import 'firestore_safe.dart';
 import 'change_password.dart';
+import 'widgets/user_account_menu.dart';
 
 class _ChartData {
   final String category;
@@ -276,10 +277,19 @@ class _DeptHeadDashboardState extends State<DeptHeadDashboard> {
                     fontSize: 13)),
           ],
           const SizedBox(width: 20),
-          const CircleAvatar(
+          UserAccountMenuButton(
             radius: 18,
             backgroundColor: AppPalette.primary,
-            child: Icon(Icons.person, color: Colors.white, size: 18),
+            foregroundColor: Colors.white,
+            onProfileChanged: (result) {
+              if (!mounted) return;
+              setState(() {
+                _myName = result.fullName;
+                if (result.department.isNotEmpty) {
+                  _myDepartment = result.department;
+                }
+              });
+            },
           ),
         ],
       ),

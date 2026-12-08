@@ -3,6 +3,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:intl/intl.dart';
 
+import 'widgets/user_account_menu.dart';
+
 class TechSubmissionForm extends StatefulWidget {
   const TechSubmissionForm({super.key});
 
@@ -78,6 +80,16 @@ class _TechSubmissionFormState extends State<TechSubmissionForm> {
         title: const Text("New Technology Transfer", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
         backgroundColor: primaryBlue,
         iconTheme: const IconThemeData(color: Colors.white),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 14),
+            child: UserAccountMenuButton(
+              radius: 16,
+              backgroundColor: Colors.white,
+              foregroundColor: primaryBlue,
+            ),
+          ),
+        ],
       ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(20),

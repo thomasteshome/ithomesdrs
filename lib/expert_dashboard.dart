@@ -13,6 +13,7 @@ import 'change_password.dart';
 import 'widgets/expert_sidebar.dart';
 import 'widgets/app_ui.dart';
 import 'widgets/notification_bell.dart';
+import 'widgets/user_account_menu.dart';
 
 class ExpertDashboard extends StatefulWidget {
   const ExpertDashboard({super.key});
@@ -690,12 +691,6 @@ class _ExpertDashboardState extends State<ExpertDashboard> {
   }
 
   Widget _buildHeader({required bool isWide}) {
-    final initials = _myName
-        .split(' ')
-        .where((p) => p.isNotEmpty)
-        .take(2)
-        .map((p) => p[0].toUpperCase())
-        .join();
     return Container(
       height: 74,
       padding: EdgeInsets.symmetric(horizontal: isWide ? 30 : 12),
@@ -737,16 +732,19 @@ class _ExpertDashboardState extends State<ExpertDashboard> {
             const SizedBox(width: 18),
           ] else
             const SizedBox(width: 8),
-          CircleAvatar(
+          UserAccountMenuButton(
             radius: 18,
             backgroundColor: AppPalette.primary,
-            child: Text(
-              initials.isEmpty ? 'E' : initials,
-              style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700),
-            ),
+            foregroundColor: Colors.white,
+            onProfileChanged: (result) {
+              if (!mounted) return;
+              setState(() {
+                _myName = result.fullName;
+                if (result.department.isNotEmpty) {
+                  _myDepartment = result.department;
+                }
+              });
+            },
           ),
           if (isWide) ...[
             const SizedBox(width: 10),
